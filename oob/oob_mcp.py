@@ -1516,8 +1516,15 @@ def tool_probe(args):
                      "可换：xxe_inband（有回显，文件内容会出现在响应体里）、"
                      "或 exfil_encoding=php_base64（PHP 目标）。")
     elif hits:
-        lines.append("- 收到回连 → 盲 XXE 成立（目标确实发起了外部请求）。")
-        lines.append("- 没拿到外带数据：换 exfil_encoding=php_base64，或改用 xxe_inband。")
+        if kind == "xxe":
+            lines.append("- 收到回连 → 盲 XXE 成立（目标确实发起了外部请求）。")
+            lines.append("- 没拿到外带数据：换 exfil_encoding=php_base64，或改用 xxe_inband。")
+        else:
+            lines.append("- 收到回连 → 盲 SSRF 成立（目标确实发起了外部请求）。")
+            lines.append("- 没拿到响应内容：这是**盲** SSRF（回连只能证明能出网）。"
+                         "若响应体里有会话标记则是**有回显型**，把参数换成内网地址"
+                         "再打一次就能直接读内网内容；否则用 oob_capability 看这个"
+                         "客户端能否跟随跳转/读取大响应，再考虑 gopher 走私。")
     elif best["inband"]:
         lines.append("- 响应体里出现了会话标记 → 有回显型带外请求，结论成立。")
     else:
