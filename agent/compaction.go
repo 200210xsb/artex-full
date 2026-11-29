@@ -43,21 +43,26 @@ type Compactor struct {
 	mu      sync.Mutex
 	running map[int64]bool
 	lastRun map[int64]time.Time
+
+	// failedBlocks 记住「压缩失败」的块（key=块签名），用于冷却：同一个必然超限的
+	// 块不该每轮都重试一次（那会把内存和 CPU 打满）。冷却期内直接跳过。
+	failedBlocks map[string]time.Time
 }
 
 // NewCompactor builds a compactor. prov/model are used for the §4 body LLM call
 // (same model the agent runs on, per §4). A nil Compactor is a safe no-op.
 func NewCompactor(prov llm.Provider, model string) *Compactor {
 	return &Compactor{
-		prov:     prov,
-		model:    model,
-		params:   defaultColdParams(),
-		n:        20,
-		m:        8,
-		cooldown: 60 * time.Second,
-		maxDur:   5 * time.Minute,
-		running:  map[int64]bool{},
-		lastRun:  map[int64]time.Time{},
+		failedBlocks: map[string]time.Time{},
+		prov:         prov,
+		model:        model,
+		params:       defaultColdParams(),
+		n:            20,
+		m:            8,
+		cooldown:     60 * time.Second,
+		maxDur:       5 * time.Minute,
+		running:      map[int64]bool{},
+		lastRun:      map[int64]time.Time{},
 	}
 }
 
@@ -254,31 +259,130 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 // changed, so any member that has since gone hot (revived) is dropped from the
 // covers set. If the block dissolves below K it is skipped.
 func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) {
-	body, err := c.compress(ctx, g, b, nodeByID)
-	if err != nil {
-		log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
-		return
+	// 一次压缩装不下整块：先按输入预算切块，每块单独压缩、各自记一条 digest。
+	// （旧行为是整块一次请求：上千节点 → 百万 token → provider 拒收 → 每轮重试，
+	//  在小内存机器上直接把内存和 swap 打满。）
+	chunks := splitBlockByBudget(b, nodeByID)
+	if len(chunks) > 1 {
+		log.Printf("[compaction] 块过大，按输入预算切成 %d 块（成员 %d）", len(chunks), len(b.Members))
 	}
-	// Re-read fresh state and drop any member that revived while we compressed.
-	fresh, _, err := loadColdGraph(ts)
-	if err != nil {
-		return
-	}
-	freshHot := fresh.hotSet()
-	members := make([]int64, 0, len(b.Members))
-	for _, mID := range b.Members {
-		if !freshHot[mID] {
-			members = append(members, mID)
+	for _, ch := range chunks {
+		if c.blockInCooldown(ch) {
+			continue // 刚失败过，冷却期内不重试
+		}
+		body, err := c.compress(ctx, g, ch, nodeByID)
+		if err != nil {
+			c.markBlockFailed(ch)
+			log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), ch.Members, err)
+			continue
+		}
+		c.clearBlockFailed(ch)
+		// Re-read fresh state and drop any member that revived while we compressed.
+		fresh, _, err := loadColdGraph(ts)
+		if err != nil {
+			return
+		}
+		freshHot := fresh.hotSet()
+		members := make([]int64, 0, len(ch.Members))
+		for _, m := range ch.Members {
+			if !freshHot[m] {
+				members = append(members, m)
+			}
+		}
+		if len(members) < c.params.K {
+			continue // block revived out from under us — leave those nodes hot, don't fold
+		}
+		final := block{Members: members, Anchors: b.Anchors}
+		payload := digestPayload(body, final, nodeByID, generation, blockSignature(final, cvers))
+		if _, err := ts.AddDigest(payload, members); err != nil {
+			log.Printf("[compaction] add digest exp=%d: %v", ts.ID(), err)
 		}
 	}
-	if len(members) < c.params.K {
-		return // block revived out from under us — leave those nodes hot, don't fold
+}
+
+// splitBlockByBudget 按单次压缩的输入字符预算把块切成若干块（贪心，尽量少切）。
+// 锚点（共同父）跟随第一块：它只是上下文锚，不参与覆盖计数。
+func splitBlockByBudget(b block, nodeByID map[int64]*db.Node) []block {
+	if len(b.Members) == 0 {
+		return []block{b}
 	}
-	final := block{Members: members, Anchors: b.Anchors}
-	payload := digestPayload(body, final, nodeByID, generation, blockSignature(final, cvers))
-	if _, err := ts.AddDigest(payload, members); err != nil {
-		log.Printf("[compaction] add digest exp=%d: %v", ts.ID(), err)
+	size := func(id int64) int { return len(nodeSummaryRaw(nodeByID[id])) + 64 }
+	total := 0
+	for _, m := range b.Members {
+		total += size(m)
 	}
+	if total <= maxCompactionInputChars {
+		return []block{b}
+	}
+	var out []block
+	cur := make([]int64, 0, len(b.Members))
+	curSize := 0
+	for _, m := range b.Members {
+		s := size(m)
+		if len(cur) > 0 && curSize+s > maxCompactionInputChars {
+			out = append(out, block{Members: cur, Anchors: b.Anchors})
+			cur = make([]int64, 0, len(b.Members))
+			curSize = 0
+		}
+		cur = append(cur, m)
+		curSize += s
+	}
+	if len(cur) > 0 {
+		out = append(out, block{Members: cur, Anchors: b.Anchors})
+	}
+	return out
+}
+
+// blockKey 给块一个稳定标识（用于失败冷却）。
+func blockKey(b block) string {
+	if len(b.Members) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d-%d", b.Members[0], len(b.Members))
+}
+
+func (c *Compactor) blockInCooldown(b block) bool {
+	key := blockKey(b)
+	if key == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.failedBlocks == nil {
+		return false
+	}
+	t, ok := c.failedBlocks[key]
+	if !ok {
+		return false
+	}
+	if time.Since(t) > failedBlockCooldown {
+		delete(c.failedBlocks, key)
+		return false
+	}
+	return true
+}
+
+func (c *Compactor) markBlockFailed(b block) {
+	key := blockKey(b)
+	if key == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.failedBlocks == nil {
+		c.failedBlocks = map[string]time.Time{}
+	}
+	c.failedBlocks[key] = time.Now()
+}
+
+func (c *Compactor) clearBlockFailed(b block) {
+	key := blockKey(b)
+	if key == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.failedBlocks, key)
 }
 
 // generationFor computes a digest's重摘代次 (§1): 1 for a fresh fold; for a major
@@ -421,9 +525,35 @@ func digestMemberIDs(n *db.Node) []int64 {
 	return append(append([]int64{}, p.MemberIDs.Facts...), p.MemberIDs.Intents...)
 }
 
+// --- 压缩输入的规模约束 ---
+//
+// 一次压缩请求的输入必须留在模型的上下文窗口内。冷图里可能攒出上千节点的
+// 连通块，而每个节点的 summary 实测能到几千 token（全量塞进去就是百万 token
+// → provider 直接拒收 → 每轮重试 → 机器被打满）。这里按字符预算切块，
+// 单节点 summary 也截断，保证单次请求的规模可控。
+const (
+	// maxCompactionInputChars 单次压缩输入的字符预算。中文按 ~3 字/token 估，
+	// 600k 字符 ≈ 200k token，给 1M 窗口留足余量。
+	maxCompactionInputChars = 600_000
+	// maxNodeSummaryChars 单个节点 summary 的截断长度。prompt 规格要求「一句话」，
+	// 实际节点常把整段工具输出写进 summary。
+	maxNodeSummaryChars = 2000
+	// failedBlockCooldown 压缩失败的块在多久内不再重试。
+	failedBlockCooldown = 30 * time.Minute
+)
+
 // --- helpers: compression input + LLM (§4) ---
 
 func nodeSummary(n *db.Node) string {
+	s := nodeSummaryRaw(n)
+	if len(s) > maxNodeSummaryChars {
+		s = s[:maxNodeSummaryChars] + "…（已截断）"
+	}
+	return s
+}
+
+// nodeSummaryRaw 取节点 payload 里的 summary/text，不做截断。
+func nodeSummaryRaw(n *db.Node) string {
 	if n == nil {
 		return ""
 	}
