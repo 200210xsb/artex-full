@@ -104,6 +104,59 @@ function pickSession(list: OOBSession[], prefer: string) {
 // 小部件
 // ---------------------------------------------------------------------------
 
+/**
+ * 从命中里还原「外带数据」。
+ *
+ * 盲 XXE 的文件内容是拼在回调 URL 的 query 里回来的（/exfil?d=<文件内容>），
+ * 原始命中里是 URL 编码的，多行文件几乎没法读。这里解出来直接给人看；
+ * 如果内容是 base64（php_base64 那条路），顺手把解码结果也给出。
+ */
+function extractExfil(hit: { path?: string; query?: string }): {
+  raw: string;
+  decoded: string | null;
+  encoding: "raw" | "base64";
+} | null {
+  const path = hit.path || "";
+  if (!path.includes("/exfil")) return null;
+  const q = hit.query || "";
+  let raw = "";
+  for (const key of ["d", "data", "file", "content"]) {
+    const m = q.match(new RegExp("(?:^|&)" + key + "=([^&]*)"));
+    if (m) {
+      raw = m[1];
+      break;
+    }
+  }
+  if (!raw && q) raw = q;
+  if (!raw) return null;
+  let text = raw;
+  try {
+    text = decodeURIComponent(raw.replace(/\+/g, " "));
+  } catch {
+    /* 不是合法百分号编码就按原样显示 */
+  }
+  // base64 判定：只由 base64 字符组成、长度是 4 的倍数、解码后是可打印内容
+  const b64 = text.replace(/\s+/g, "");
+  if (b64.length >= 8 && b64.length % 4 === 0 && /^[A-Za-z0-9+/=]+$/.test(b64)) {
+    try {
+      const bin = atob(b64);
+      let printable = true;
+      for (let i = 0; i < bin.length; i++) {
+        const c = bin.charCodeAt(i);
+        if (c === 9 || c === 10 || c === 13 || (c >= 32 && c < 127)) continue;
+        printable = false;
+        break;
+      }
+      if (printable) {
+        return { raw: text, decoded: bin, encoding: "base64" };
+      }
+    } catch {
+      /* 不是 base64 */
+    }
+  }
+  return { raw: text, decoded: null, encoding: "raw" };
+}
+
 function HelpDot({ tip }: { tip: string }) {
   return (
     <span
@@ -669,6 +722,31 @@ export default function OOBPage() {
                           <pre className="whitespace-pre-wrap font-mono text-[10px] leading-relaxed">
                             {detail.body || "（空）"}
                           </pre>
+                          {(() => {
+                            const ex = extractExfil(detail.hit);
+                            if (!ex) return null;
+                            return (
+                              <div className="mt-3">
+                                <p className="mb-1 flex items-center gap-1 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                                  外带数据（盲 XXE 取回的原文）
+                                  <HelpDot tip="文件内容是拼在回调 URL 的 query 里回来的，这里已做 URL 解码；base64 的同时给出解码结果。" />
+                                </p>
+                                <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded border border-emerald-500/30 bg-emerald-500/5 p-2 font-mono text-[10px] leading-relaxed">
+                                  {ex.raw}
+                                </pre>
+                                {ex.decoded !== null ? (
+                                  <>
+                                    <p className="mb-1 mt-2 text-[10px] font-medium text-muted-foreground">
+                                      base64 解码后
+                                    </p>
+                                    <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded border p-2 font-mono text-[10px] leading-relaxed">
+                                      {ex.decoded}
+                                    </pre>
+                                  </>
+                                ) : null}
+                              </div>
+                            );
+                          })()}
                         </div>
                       </div>
                     </div>
