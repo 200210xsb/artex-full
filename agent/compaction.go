@@ -60,9 +60,11 @@ func NewCompactor(prov llm.Provider, model string) *Compactor {
 		n:            20,
 		m:            8,
 		cooldown:     60 * time.Second,
-		maxDur:       5 * time.Minute,
-		running:      map[int64]bool{},
-		lastRun:      map[int64]time.Time{},
+		// 一轮后台压缩要跑多个块（块按输入预算切分），5 分钟跑不完 10+ 个块，
+		// 后面的块会撞上 deadline 全部失败。放宽到 12 分钟。
+		maxDur:  12 * time.Minute,
+		running: map[int64]bool{},
+		lastRun: map[int64]time.Time{},
 	}
 }
 
@@ -533,8 +535,13 @@ func digestMemberIDs(n *db.Node) []int64 {
 // 单节点 summary 也截断，保证单次请求的规模可控。
 const (
 	// maxCompactionInputChars 单次压缩输入的字符预算。中文按 ~3 字/token 估，
-	// 600k 字符 ≈ 200k token，给 1M 窗口留足余量。
-	maxCompactionInputChars = 600_000
+	// 150k 字符 ≈ 50k token。
+	//
+	// 为什么不是更大：实测 600k 字符（≈200k token）的块不会再被 provider 以
+	// 「超出上下文窗口」拒收，但请求会在网关侧**超时**（context deadline
+	// exceeded）——大输入的首字延迟太高，一轮后台压缩的时限（maxDur）根本跑不
+	// 完，后面的块全被 deadline 掐掉。50k token 规模实测能在时限内跑完。
+	maxCompactionInputChars = 150_000
 	// maxNodeSummaryChars 单个节点 summary 的截断长度。prompt 规格要求「一句话」，
 	// 实际节点常把整段工具输出写进 summary。
 	maxNodeSummaryChars = 2000
