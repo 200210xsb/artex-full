@@ -19,13 +19,17 @@ MAX_MEM_RATIO="${ARTEX_MAX_MEM_RATIO:-90}"        # 内存占 MemoryMax 的百�
 mkdir -p "$STATE_DIR"
 fails_file="$STATE_DIR/health_fails"
 fails=$(cat "$fails_file" 2>/dev/null || echo 0)
+mem_fails_file="$STATE_DIR/mem_fails"
+mem_fails=$(cat "$mem_fails_file" 2>/dev/null || echo 0)
 
 log() { printf '[artex-watchdog] %s\n' "$*"; }
 
 restart() {
   log "重启 $UNIT：$1"
-  systemctl restart "$UNIT"
+  # 加超时：整机内存打满时 systemctl 可能长时间无响应，不能让脚本挂死在这。
+  timeout 120 systemctl restart "$UNIT" || log "重启命令超时或失败"
   echo 0 > "$fails_file"
+  echo 0 > "$mem_fails_file"
   exit 0
 }
 
@@ -58,4 +62,22 @@ if [ -n "$cg" ] && [ -r "/sys/fs/cgroup$cg/cgroup.procs" ]; then
   fi
 fi
 
-log "正常（procs=$procs, health=ok）"
+# ④ 系统级内存水位（2026-11-29 实况）：
+#    cgroup 上限 2.4G，但整机只有 3.6G，Postgres/Mongo/dockerd 还要吃掉 1.5G。
+#    于是 cgroup 远没到上限，整机 swap 已经被填满 → 全体进程（包括 sshd）饿死，
+#    连本看门狗都跑不动 → 整机假死、只能从云控制台重启。
+#    这里再兜一层：系统可用内存过低（或 swap 已吃掉 1G）连续两次 → 重启后端把 Go 堆放掉。
+MIN_AVAIL_MB="${ARTEX_MIN_AVAIL_MB:-300}"
+MAX_SWAP_USED_MB="${ARTEX_MAX_SWAP_USED_MB:-1024}"
+avail_mb=$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo)
+swap_used_mb=$(awk '/^SwapTotal:/{t=$2} /^SwapFree:/{f=$2} END{if(t>0) printf "%d", (t-f)/1024; else print 0}' /proc/meminfo)
+if [ "${avail_mb:-0}" -lt "$MIN_AVAIL_MB" ] || [ "${swap_used_mb:-0}" -gt "$MAX_SWAP_USED_MB" ]; then
+  mem_fails=$((mem_fails + 1))
+  echo "$mem_fails" > "$mem_fails_file"
+  log "系统内存告警（可用 ${avail_mb}MB / swap 已用 ${swap_used_mb}MB）($mem_fails/2)"
+  [ "$mem_fails" -ge 2 ] && restart "系统可用内存 ${avail_mb}MB、swap 已用 ${swap_used_mb}MB"
+  exit 0
+fi
+echo 0 > "$mem_fails_file"
+
+log "正常（procs=$procs, health=ok, avail=${avail_mb}MB, swap=${swap_used_mb}MB）"
