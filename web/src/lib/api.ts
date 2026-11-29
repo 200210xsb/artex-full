@@ -1468,6 +1468,22 @@ export const api = {
     get<OOBCapability>(`/oob/capability?session_id=${encodeURIComponent(sessionId)}`),
   oobPayloads: (sessionId: string) =>
     get<OOBPayloadsResponse>(`/oob/payloads?session_id=${encodeURIComponent(sessionId)}`),
+  // 手动盲 SSRF / 盲 XXE 外带探测（服务端调 OOB MCP 的 oob_probe 工具）
+  oobProbe: (input: {
+    kind: "ssrf" | "xxe";
+    url: string;
+    method?: string;
+    headers?: Record<string, string>;
+    param?: string;
+    body_template?: string;
+    file?: string;
+    exfil_encoding?: "raw" | "php_base64";
+    variant?: string;
+    timeout?: number;
+    label?: string;
+    note?: string;
+    egress?: string;
+  }) => post<{ result: string; egress: string }>("/oob/probe", input),
   webshellSaveSession: (input: WebshellSessionInput) =>
     post<{ session: WebshellSession; overwritten: boolean }>("/webshell/sessions", {
       name: input.name,

@@ -39,6 +39,8 @@ import type {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { OOBProbePanel } from "./oob-probe-panel";
+
 // ---------------------------------------------------------------------------
 // 常量
 // ---------------------------------------------------------------------------
@@ -201,7 +203,7 @@ export default function OOBPage() {
   const [payloadWarn, setPayloadWarn] = React.useState("");
   const [detail, setDetail] = React.useState<OOBHitDetail | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
-  const [tab, setTab] = React.useState<"ledger" | "capability" | "payloads">("ledger");
+  const [tab, setTab] = React.useState<"ledger" | "capability" | "payloads" | "probe">("ledger");
   const [pollMs, setPollMs] = React.useState(3000);
   const [busy, setBusy] = React.useState(false);
 
@@ -440,6 +442,7 @@ export default function OOBPage() {
             ["ledger", "回连台账"],
             ["capability", "能力判定"],
             ["payloads", "投喂载荷"],
+            ["probe", "盲注探测"],
           ] as const).map(([v, label]) => (
             <button
               key={v}
@@ -727,6 +730,10 @@ export default function OOBPage() {
             ) : null}
 
             {/* ---------- 投喂载荷 ---------- */}
+            {tab === "probe" ? (
+              <OOBProbePanel onDone={() => void loadTop()} />
+            ) : null}
+
             {tab === "payloads" ? (
               <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto overscroll-contain p-4">
                 {payloadWarn ? (

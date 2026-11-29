@@ -1046,6 +1046,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/oob/hits/{id}", s.oobHitDetail)
 	mux.HandleFunc("GET /api/oob/capability", s.oobCapability)
 	mux.HandleFunc("GET /api/oob/payloads", s.oobPayloads)
+	// 手动盲 SSRF / 盲 XXE 外带探测（走 OOB MCP 的 oob_probe 工具）
+	mux.HandleFunc("POST /api/oob/probe", s.oobProbe)
 	mux.HandleFunc("POST /api/nuclei/match", s.nucleiMatch)
 	mux.HandleFunc("POST /api/nuclei/autorun", s.nucleiAutorun)
 
