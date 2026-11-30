@@ -44,6 +44,20 @@ else
   exit 0
 fi
 
+# ①.5 归档/恢复作业进行中：归档大任务时进程内存会顶到 MemoryHigh（实测 1.7G）
+# 并大量吃 swap，守护脚本此时按内存阈值重启，只会把归档打断，留下
+# "上次归档进程异常退出，请手动重试"——用户重试又被下一次重启打断，形成死循环。
+# 有活跃归档作业时放宽内存类阈值（健康检查、进程数上限仍然生效）。
+ARCHIVE_QUIET=""
+if command -v docker >/dev/null 2>&1; then
+  act=$(timeout 12 docker exec artex-postgres-1 psql -U artex -d artex -tAc \
+        "select count(*) from task_archives where state in ('archiving','restoring','deleting')" \
+        2>/dev/null | tr -d '[:space:]')
+  if [ "${act:-0}" -gt 0 ] 2>/dev/null; then
+    ARCHIVE_QUIET=1
+  fi
+fi
+
 # ② 进程数：MCP 子进程泄漏的第一征兆。
 procs="?"
 cg=$(systemctl show -p ControlGroup --value "$UNIT" 2>/dev/null)
@@ -57,7 +71,9 @@ if [ -n "$cg" ] && [ -r "/sys/fs/cgroup$cg/cgroup.procs" ]; then
     max=$(cat "/sys/fs/cgroup$cg/memory.max")
     if [ "$max" != "max" ] && [ "$max" -gt 0 ]; then
       pct=$(( cur * 100 / max ))
-      [ "$pct" -ge "$MAX_MEM_RATIO" ] && restart "cgroup 内存占用 ${pct}%（$((cur/1048576))MB / $((max/1048576))MB）"
+      if [ -z "$ARCHIVE_QUIET" ] && [ "$pct" -ge "$MAX_MEM_RATIO" ]; then
+        restart "cgroup 内存占用 ${pct}%（$((cur/1048576))MB / $((max/1048576))MB）"
+      fi
     fi
   fi
 fi
@@ -71,6 +87,11 @@ MIN_AVAIL_MB="${ARTEX_MIN_AVAIL_MB:-300}"
 MAX_SWAP_USED_MB="${ARTEX_MAX_SWAP_USED_MB:-1024}"
 avail_mb=$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo)
 swap_used_mb=$(awk '/^SwapTotal:/{t=$2} /^SwapFree:/{f=$2} END{if(t>0) printf "%d", (t-f)/1024; else print 0}' /proc/meminfo)
+if [ -n "$ARCHIVE_QUIET" ]; then
+  # 归档在跑：只拦"整机真的快没内存了"这种程度，别把作业打断。
+  MIN_AVAIL_MB=${ARTEX_ARCHIVE_MIN_AVAIL_MB:-120}
+  MAX_SWAP_USED_MB=${ARTEX_ARCHIVE_MAX_SWAP_USED_MB:-3500}
+fi
 if [ "${avail_mb:-0}" -lt "$MIN_AVAIL_MB" ] || [ "${swap_used_mb:-0}" -gt "$MAX_SWAP_USED_MB" ]; then
   mem_fails=$((mem_fails + 1))
   echo "$mem_fails" > "$mem_fails_file"
@@ -80,4 +101,4 @@ if [ "${avail_mb:-0}" -lt "$MIN_AVAIL_MB" ] || [ "${swap_used_mb:-0}" -gt "$MAX_
 fi
 echo 0 > "$mem_fails_file"
 
-log "正常（procs=$procs, health=ok, avail=${avail_mb}MB, swap=${swap_used_mb}MB）"
+log "正常（procs=$procs, health=ok, avail=${avail_mb}MB, swap=${swap_used_mb}MB${ARCHIVE_QUIET:+, 归档作业进行中}）"
