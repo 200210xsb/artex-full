@@ -1334,10 +1334,15 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			WHERE exploration_id=task.exploration_id AND kind='result'
 		) token_metrics ON true
 		LEFT JOIN LATERAL (
+			-- 按 id 倒序取最后一条：activity.id 单调递增（created_at 由 now() 填），
+			-- 语义等价但能用 idx_act_since(exploration_id, id) 直接反向扫一行。
+			-- 之前写 ORDER BY created_at DESC，规划器在这个 lateral 里退化成大范围
+			-- 扫描：实测每个任务 635ms、8 个循环吃掉 10 万 buffer，整个 /api/tasks
+			-- 要 5 秒——页面轮询它，UI 就像卡死（磁盘读被打满、swap 跟着涨）。
 			SELECT EXTRACT(EPOCH FROM created_at)::bigint AS created_at
 			FROM activity
 			WHERE exploration_id=task.exploration_id
-			ORDER BY created_at DESC
+			ORDER BY id DESC
 			LIMIT 1
 		) latest_activity ON true
 		LEFT JOIN LATERAL (
