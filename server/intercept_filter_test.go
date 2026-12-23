@@ -12,7 +12,7 @@ import (
 )
 
 func TestInterceptFilterHTTP(t *testing.T) {
-	dsn, _, err := db.DSN()
+	dsn, _, err := db.TestDSN()
 	if err != nil {
 		t.Skip("no test database configured")
 	}

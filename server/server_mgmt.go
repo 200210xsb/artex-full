@@ -1690,7 +1690,7 @@ func (s *Server) fsDeletePath(w http.ResponseWriter, r *http.Request) {
 	}
 	fullPath := filepath.Join(s.skillDir, name, file)
 	if _, err := os.Stat(fullPath); os.IsNotExist(err) {
-		writeErr(w, 404, "not found")
+		writeErr(w, 404, "file not found")
 		return
 	}
 	if err := os.RemoveAll(fullPath); err != nil {

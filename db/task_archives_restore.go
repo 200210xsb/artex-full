@@ -155,27 +155,38 @@ func (d *DB) RestoreTaskArchiveWithLLMRecords(
 	if llmRecords == nil {
 		return nil, errors.New("nil streamed LLM record reader")
 	}
-	return d.restoreTaskArchive(archiveID, snapshot, remainingTimeoutSeconds, llmRecords)
+	return d.restoreTaskArchive(archiveID, snapshot, remainingTimeoutSeconds,
+		map[string]io.Reader{"llm_records": llmRecords})
+}
+
+// RestoreTaskArchiveWithStreams restores a package whose heavyweight tables are
+// stored as NDJSON sequences outside manifest.json.
+func (d *DB) RestoreTaskArchiveWithStreams(
+	archiveID int64,
+	snapshot *TaskArchiveSnapshot,
+	remainingTimeoutSeconds int64,
+	streams map[string]io.Reader,
+) ([]string, error) {
+	return d.restoreTaskArchive(archiveID, snapshot, remainingTimeoutSeconds, streams)
 }
 
 func (d *DB) restoreTaskArchive(
 	archiveID int64,
 	snapshot *TaskArchiveSnapshot,
 	remainingTimeoutSeconds int64,
-	llmRecords io.Reader,
+	streams map[string]io.Reader,
 ) ([]string, error) {
 	if snapshot == nil || !IsTaskArchiveFormatSupported(snapshot.FormatVersion) {
 		return nil, ErrTaskArchiveFormatMismatch
 	}
-	streamedLLMRecords := snapshot.StreamedTables["llm_records"]
-	if (len(snapshot.StreamedTables) > 0 && snapshot.FormatVersion < 2) ||
-		len(snapshot.StreamedTables) > 1 ||
-		(len(snapshot.StreamedTables) == 1 && streamedLLMRecords != TaskArchiveLLMRecordsPath) {
+	if len(snapshot.StreamedTables) > 0 && snapshot.FormatVersion < 2 {
 		return nil, fmt.Errorf("%w: unsupported streamed table metadata", ErrTaskArchiveFormatMismatch)
 	}
-	if streamedLLMRecords != "" && llmRecords == nil {
-		return nil, fmt.Errorf("%w: streamed LLM records are missing", ErrTaskArchiveFormatMismatch)
+	// 每个流式表都必须在白名单内，且路径必须等于该表的规范路径；
+	if err := validateArchiveStreams(snapshot, streams); err != nil {
+		return nil, err
 	}
+	streamedLLMRecords := snapshot.StreamedTables["llm_records"]
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
@@ -242,20 +253,40 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	}
 	// Insert graph rows in foreign-key order. The archived stub has no graph rows,
 	// so an ID conflict signals external corruption and must stop the restore.
-	for _, table := range []string{"exploration_nodes", "exploration_edges", "exploration_anchors", "task_constraints", "activity"} {
+	for _, table := range []string{"exploration_nodes", "exploration_edges", "exploration_anchors", "task_constraints"} {
 		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
+	}
+	if reader, streamed := streams["activity"]; streamed {
+		count, err := insertArchiveJSONSequenceRows(tx, "activity", reader)
+		if err != nil {
+			return nil, fmt.Errorf("restore activity: %w", err)
+		}
+		if expected := snapshot.DataCounts["activity"]; count != expected {
+			return nil, fmt.Errorf("restore activity: row count %d does not match manifest %d", count, expected)
+		}
+	} else if err := insertArchiveRows(tx, "activity", remappedTables["activity"]); err != nil {
+		return nil, fmt.Errorf("restore activity: %w", err)
 	}
 	if warning, err := restoreTaskRelations(tx, taskID, remappedTables["task_relations"]); err != nil {
 		return nil, err
 	} else {
 		warnings = append(warnings, warning...)
 	}
-	for _, table := range []string{"side_question_sessions", "side_question_requests"} {
-		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
-			return nil, fmt.Errorf("restore %s: %w", table, err)
+	if reader, streamed := streams["side_question_sessions"]; streamed {
+		count, err := insertArchiveJSONSequenceRows(tx, "side_question_sessions", reader)
+		if err != nil {
+			return nil, fmt.Errorf("restore side_question_sessions: %w", err)
 		}
+		if expected := snapshot.DataCounts["side_question_sessions"]; count != expected {
+			return nil, fmt.Errorf("restore side_question_sessions: row count %d does not match manifest %d", count, expected)
+		}
+	} else if err := insertArchiveRows(tx, "side_question_sessions", remappedTables["side_question_sessions"]); err != nil {
+		return nil, fmt.Errorf("restore side_question_sessions: %w", err)
+	}
+	if err := insertArchiveRows(tx, "side_question_requests", remappedTables["side_question_requests"]); err != nil {
+		return nil, fmt.Errorf("restore side_question_requests: %w", err)
 	}
 	if warning, err := restoreTaskScopes(tx, remappedTables["task_scope"]); err != nil {
 		return nil, err
@@ -276,7 +307,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 		return nil, fmt.Errorf("restore finding traffic: %w", err)
 	}
 	if streamedLLMRecords != "" {
-		count, err := insertArchiveJSONSequenceRows(tx, "llm_records", llmRecords)
+		count, err := insertArchiveJSONSequenceRows(tx, "llm_records", streams["llm_records"])
 		if err != nil {
 			return nil, fmt.Errorf("restore llm_records: %w", err)
 		}
@@ -361,22 +392,44 @@ func rowExists(tx *sql.Tx, table string, id int64) bool {
 	return exists
 }
 
+// archiveSideQuestionDefaultField reports the jsonb column that v3 archives may
+// omit, and which json_populate_record(sets) would therefore insert as NULL —
+// bypassing the SQL default and violating the NOT NULL constraint.
+func archiveSideQuestionDefaultField(table string) string {
+	switch table {
+	case "side_question_sessions":
+		return "memory"
+	case "side_question_requests":
+		return "context_info"
+	}
+	return ""
+}
+
+// fillArchiveRowDefaults patches one decoded row in place for tables whose older
+// archives predate a NOT NULL jsonb column. Shared by the inline and the streaming
+// restore paths so both stay compatible with v3 packages.
+func fillArchiveRowDefaults(table string, row map[string]json.RawMessage) bool {
+	field := archiveSideQuestionDefaultField(table)
+	if field == "" {
+		return false
+	}
+	if len(row[field]) == 0 || string(row[field]) == "null" {
+		row[field] = json.RawMessage(`{}`)
+		return true
+	}
+	return false
+}
+
 func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	// json_populate_recordset inserts NULL for absent columns, bypassing SQL
 	// defaults. Preserve compatibility with v3 archives predating side memory.
-	if (table == "side_question_sessions" || table == "side_question_requests") && len(raw) > 0 {
+	if archiveSideQuestionDefaultField(table) != "" && len(raw) > 0 {
 		var rows []map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &rows); err != nil {
 			return err
 		}
-		field := "memory"
-		if table == "side_question_requests" {
-			field = "context_info"
-		}
 		for _, row := range rows {
-			if len(row[field]) == 0 || string(row[field]) == "null" {
-				row[field] = json.RawMessage(`{}`)
-			}
+			fillArchiveRowDefaults(table, row)
 		}
 		var err error
 		raw, err = json.Marshal(rows)
@@ -401,10 +454,12 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 }
 
 func insertArchiveJSONSequenceRows(tx *sql.Tx, table string, reader io.Reader) (int64, error) {
-	if table != "llm_records" {
+	if _, allowed := taskArchiveStreamableTables[table]; !allowed {
 		return 0, fmt.Errorf("archive streamed restore table %q is not allowed", table)
 	}
-	statement, err := tx.Prepare(`INSERT INTO llm_records SELECT * FROM json_populate_record(NULL::llm_records,$1::json)`)
+	// 表名来自白名单常量（非用户输入），因此可以安全地拼进 SQL。
+	statement, err := tx.Prepare(`INSERT INTO ` + table +
+		` SELECT * FROM json_populate_record(NULL::` + table + `,$1::json)`)
 	if err != nil {
 		return 0, err
 	}
@@ -421,6 +476,22 @@ func insertArchiveJSONSequenceRows(tx *sql.Tx, table string, reader io.Reader) (
 		trimmed := bytes.TrimSpace(raw)
 		if len(trimmed) == 0 || trimmed[0] != '{' {
 			return 0, errors.New("streamed archive row must be a JSON object")
+		}
+		// 老归档可能缺少 NOT NULL 的 jsonb 列（如 side_question_sessions.memory）。
+		// json_populate_record 对缺失列写 NULL，会绕过 DEFAULT '{}' 并触发约束错误，
+		// 因此这里必须与整表路径用同一份补丁逻辑。
+		if archiveSideQuestionDefaultField(table) != "" {
+			var row map[string]json.RawMessage
+			if err := json.Unmarshal(trimmed, &row); err != nil {
+				return 0, err
+			}
+			if fillArchiveRowDefaults(table, row) {
+				patched, err := json.Marshal(row)
+				if err != nil {
+					return 0, err
+				}
+				trimmed = patched
+			}
 		}
 		if _, err := statement.Exec(string(trimmed)); err != nil {
 			return 0, err
@@ -790,4 +861,43 @@ WHERE task.archived_at IS NOT NULL`)
 		out = append(out, raw)
 	}
 	return out, rows.Err()
+}
+
+// validateArchiveStreams decides whether the streamed-table metadata in a
+// manifest is acceptable and whether every declared stream has a reader.
+//
+// Rules, in order:
+//   - streaming at all requires format >= 2 (v1 packages inlined everything);
+//   - each declared table must be a known streamable table, and its path must be
+//     exactly that table's canonical path — the archive is an external file, so a
+//     tampered manifest must not redirect reads elsewhere or pick an INSERT target;
+//   - every declared table must have a reader;
+//   - more than one streamed table requires format >= 4. Older packages only ever
+//     streamed llm_records, so this keeps their meaning unambiguous.
+//
+// Kept separate from restoreTaskArchive so the contract can be tested without a
+// live PostgreSQL connection.
+func validateArchiveStreams(snapshot *TaskArchiveSnapshot, streams map[string]io.Reader) error {
+	if snapshot == nil {
+		return fmt.Errorf("%w: nil archive snapshot", ErrTaskArchiveFormatMismatch)
+	}
+	if len(snapshot.StreamedTables) == 0 {
+		return nil
+	}
+	if snapshot.FormatVersion < 2 {
+		return fmt.Errorf("%w: streamed tables require format v2 or later", ErrTaskArchiveFormatMismatch)
+	}
+	if snapshot.FormatVersion < 4 && len(snapshot.StreamedTables) > 1 {
+		return fmt.Errorf("%w: multi-table streaming requires format v4", ErrTaskArchiveFormatMismatch)
+	}
+	for table, relative := range snapshot.StreamedTables {
+		want, allowed := taskArchiveStreamableTables[table]
+		if !allowed || relative != want {
+			return fmt.Errorf("%w: unsupported streamed table %q", ErrTaskArchiveFormatMismatch, table)
+		}
+		if streams[table] == nil {
+			return fmt.Errorf("%w: streamed %s is missing", ErrTaskArchiveFormatMismatch, table)
+		}
+	}
+	return nil
 }

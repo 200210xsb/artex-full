@@ -132,8 +132,25 @@ type oobHit struct {
 	UA         string  `json:"ua"`
 	BodyLen    int     `json:"body_len"`
 	Truncated  bool    `json:"truncated"`
+	// Exfil 是从这次回连里识别出的「带回来的数据」。
+	// 由 path/query/body 现场推导，不入库，避免动 hits 表结构。
+	// 盲 XXE 的文件内容、盲 SSRF 带出的响应等都落在这里。
+	Exfil OOBExfil `json:"exfil"`
 	// Origin 区分「我们自己投的载荷回连」(payload) 与「外部未知来访」(external)。
 	Origin  string `json:"origin"`
+	// ── 第 17 批：原始流量留存与协议识别 ──
+	// RawLen 是原始报文的字节数（截断前的真实长度）。列表拿它显示报文规模，
+	// 不拿正文本体：100 条 × 16KB = 1.6MB，会把首屏和 MCP 调用一起拖慢。
+	RawLen int `json:"raw_len"`
+	// Proto 是监听器现场判定的协议：http / tls / ldap / redis / smtp / mysql / tcp。
+	// 空串表示这是本轮升级之前落库的老数据，UI 应显示「—」而不是留白。
+	Proto string `json:"proto"`
+	// ProtoDetail 记录判定依据，例如 nonstandard-method（非标准 HTTP 方法）
+	// 或 tcp-listen:18893（来自哪个 TCP 端口）。复核时省一次猜测。
+	ProtoDetail string `json:"proto_detail"`
+	// Raw 是完整原始报文：HTTP 为「请求行 + 头 + 体」，TCP 为十六进制转储。
+	// 仅详情接口返回（列表里为空并由 omitempty 省掉），控制响应体积。
+	Raw     string `json:"raw,omitempty"`
 	Headers string `json:"-"`
 	Body    string `json:"-"`
 }
@@ -401,10 +418,14 @@ func (s *Server) oobHits(w http.ResponseWriter, r *http.Request) {
 	}
 	defer db.Close()
 
+	// 新增 raw_len/proto/proto_detail 供列表显示徽标；**刻意不取 raw 正文**（见 oobHit 注释）。
+	// COALESCE 保护升级前的老行：这些列在旧库里是 NULL，不加保护会让 Scan 直接报错，
+	// 表现为「整个列表接口 500」而不是「老数据显示为空」。
 	sqlStr := `SELECT id, session_id, COALESCE(variant,''), ts, COALESCE(method,''),
 		COALESCE(scheme,''), COALESCE(host,''), COALESCE(path,''), COALESCE(query,''),
 		COALESCE(remote_ip,''), COALESCE(remote_port,0), COALESCE(ua,''),
-		COALESCE(body_len,0), COALESCE(truncated,0), COALESCE(origin,'payload')
+		COALESCE(body_len,0), COALESCE(truncated,0), COALESCE(origin,'payload'),
+		COALESCE(raw_len,0), COALESCE(proto,''), COALESCE(proto_detail,'')
 		FROM hits`
 	args := []any{}
 	if sessionID != "" {
@@ -427,11 +448,24 @@ func (s *Server) oobHits(w http.ResponseWriter, r *http.Request) {
 		var truncated int
 		if err := rows.Scan(&h.ID, &h.SessionID, &h.Variant, &h.TS, &h.Method, &h.Scheme,
 			&h.Host, &h.Path, &h.Query, &h.RemoteIP, &h.RemotePort, &h.UA,
-			&h.BodyLen, &truncated, &h.Origin); err != nil {
+			&h.BodyLen, &truncated, &h.Origin,
+			&h.RawLen, &h.Proto, &h.ProtoDetail); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
 		h.Truncated = truncated != 0
+		// 列表不取 body（json:"-"），只从 path/query 推外带数据。
+		// 例外：FTP 通道的内容全在 body 里（path/query 只有 token，没有数据），
+		// 不补查 body 就永远显示不出外带文件。这里只对 ftp 行单独取一次。
+		if h.Scheme == "ftp" {
+			var ftpBody string
+			if err := db.QueryRow("SELECT COALESCE(body,'') FROM hits WHERE id = ?",
+				h.ID).Scan(&ftpBody); err == nil {
+				h.Exfil = extractOOBFTPExfil(ftpBody)
+			}
+		} else {
+			h.Exfil = extractOOBExfil(h.Path, h.Query, "")
+		}
 		out = append(out, h)
 	}
 	writeJSON(w, 200, map[string]any{"hits": out})
@@ -453,18 +487,33 @@ func (s *Server) oobHitDetail(w http.ResponseWriter, r *http.Request) {
 
 	var h oobHit
 	var truncated int
+	// 注意：origin 必须一起取。此前这里漏了它，导致详情接口的 origin 恒为空串
+	// （库里和列表接口都是对的），前端在详情页无法区分「载荷回连」与「外部来访」。
+	// 详情多取 raw 正文 + 3 个识别字段：单条最多 16KB，可以直接给前端。
 	err = db.QueryRow(`SELECT id, session_id, COALESCE(variant,''), ts, COALESCE(method,''),
 		COALESCE(scheme,''), COALESCE(host,''), COALESCE(path,''), COALESCE(query,''),
 		COALESCE(remote_ip,''), COALESCE(remote_port,0), COALESCE(ua,''),
-		COALESCE(body_len,0), COALESCE(truncated,0), COALESCE(headers,''), COALESCE(body,'')
+		COALESCE(body_len,0), COALESCE(truncated,0), COALESCE(headers,''), COALESCE(body,''),
+		COALESCE(origin,'payload'),
+		COALESCE(raw,''), COALESCE(raw_len,0), COALESCE(proto,''), COALESCE(proto_detail,'')
 		FROM hits WHERE id = ?`, id).Scan(&h.ID, &h.SessionID, &h.Variant, &h.TS, &h.Method,
 		&h.Scheme, &h.Host, &h.Path, &h.Query, &h.RemoteIP, &h.RemotePort, &h.UA,
-		&h.BodyLen, &truncated, &h.Headers, &h.Body)
+		&h.BodyLen, &truncated, &h.Headers, &h.Body, &h.Origin,
+		&h.Raw, &h.RawLen, &h.Proto, &h.ProtoDetail)
 	if err != nil {
-		writeErr(w, 404, "not found")
+		writeErr(w, 404, "hit not found")
 		return
 	}
 	h.Truncated = truncated != 0
+	// 详情有 body，POST 型外带也能识别。
+	// FTP 通道的 body 是「被外带文件的原文」，语义与 HTTP 请求体完全不同，
+	// 必须按 scheme 分流；否则多行文件内容会被当普通 body 忽略（实测命中 #5259
+	// 的 body 是 5 行 /etc/passwd，却报 exfil.present=false）。
+	if h.Scheme == "ftp" {
+		h.Exfil = extractOOBFTPExfil(h.Body)
+	} else {
+		h.Exfil = extractOOBExfil(h.Path, h.Query, h.Body)
+	}
 
 	// headers 存的是 JSON 字符串，展开成对象给前端直接用。
 	var headers map[string]any
@@ -480,6 +529,9 @@ func (s *Server) oobHitDetail(w http.ResponseWriter, r *http.Request) {
 		// hit 结构里 headers/body 都标了 json:"-"（列表接口没必要带整包），
 		// 详情这里单独给出，前端直接渲染。
 		"body": h.Body,
+		// raw 已在 hit.raw 里（json:"raw,omitempty"），这里再显式给一份，
+		// 让前端可以直接读 data.raw，不必深入到 data.hit.raw。
+		"raw": h.Raw,
 	})
 }
 
@@ -497,6 +549,17 @@ func (s *Server) oobCapability(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer db.Close()
+
+	// 会话必须真实存在，否则"查不到回连"会被误读成"这个会话只是还没回连"。
+	// ext 是外部来访的合成会话（sessions 表里没有行，payloads 同样特判它），
+	// 且它是 hits 里占比最大的来源，必须豁免。
+	if sessionID != "ext" {
+		var probe string
+		if err := db.QueryRow(`SELECT id FROM sessions WHERE id = ?`, sessionID).Scan(&probe); err != nil {
+			writeErr(w, 404, "session not found")
+			return
+		}
+	}
 
 	rows, err := db.Query(`SELECT id, session_id, COALESCE(variant,''), ts, COALESCE(headers,'')
 		FROM hits WHERE session_id = ? ORDER BY id`, sessionID)

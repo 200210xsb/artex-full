@@ -154,7 +154,7 @@ func (s *Server) pgGetLLMRecord(w http.ResponseWriter, r *http.Request) {
 	}
 	rec, err := s.m.PG().GetLLMRecord(id)
 	if err != nil {
-		writeErr(w, 404, "not found")
+		writeErr(w, 404, "record not found")
 		return
 	}
 	writeJSON(w, 200, rec)

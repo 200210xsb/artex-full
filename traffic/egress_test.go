@@ -87,14 +87,14 @@ func TestPreferDirectHonorsRules(t *testing.T) {
 		url  string
 		want bool
 	}{
-		{"https://fs.ys7.com/upload.php", true},        // 显式直连
-		{"https://open.ys7.com/upload", true},          // 子域按后缀命中
-		{"https://must-proxy.example.cn/api", false},   // 显式走出口
+		{"https://fs.ys7.com/upload.php", true},      // 显式直连
+		{"https://open.ys7.com/upload", true},        // 子域按后缀命中
+		{"https://must-proxy.example.cn/api", false}, // 显式走出口
 		{"https://sub.must-proxy.example.cn/api", false},
-		{"http://127.0.0.1:8080/x", true},              // 回环：出口到不了
-		{"https://10.1.2.3/x", true},                   // 私网：出口到不了
+		{"http://127.0.0.1:8080/x", true}, // 回环：出口到不了
+		{"https://10.1.2.3/x", true},      // 私网：出口到不了
 		{"https://192.168.1.1/x", true},
-		{"https://[::1]/x", true},                      // IPv6 回环
+		{"https://[::1]/x", true}, // IPv6 回环
 	}
 	for _, c := range cases {
 		if got := tf.preferDirect(reqFor(t, c.url)); got != c.want {

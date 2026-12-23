@@ -66,13 +66,13 @@ func TestWebuiBaseURIUserinfoRegex(t *testing.T) {
 		baseURI string
 		dirty   bool
 	}{
-		// 真实的病态输入：地址栏是 http://artex:200210xsb%40XSB@106.54.218.129:8787/...
-		{"http://artex:200210xsb%40XSB@106.54.218.129:8787/function/webshell/", true},
+		// 真实的病态输入：地址栏是 http://artex:testpass%40XSB@203.0.113.10:8787/...
+		{"http://artex:testpass%40XSB@203.0.113.10:8787/function/webshell/", true},
 		{"http://user@host:8787/", true},
 		{"https://u:p@host/", true},
 		// 正常输入必须判为干净，否则会无限重载
-		{"http://106.54.218.129:8787/function/webshell/", false},
-		{"http://106.54.218.129:8787/", false},
+		{"http://203.0.113.10:8787/function/webshell/", false},
+		{"http://203.0.113.10:8787/", false},
 		{"https://host:8787/a/b?x=1@2", false}, // @ 在路径里，不是 userinfo
 		{"https://host/", false},
 		{"", false},

@@ -2,25 +2,17 @@
 
 import * as React from "react";
 
-import Link from "next/link";
-
 import {
-  BanIcon,
   BuildingIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
-  DownloadIcon,
-  GitBranchIcon,
   GlobeIcon,
   KeyRoundIcon,
   LayoutTemplateIcon,
   LinkIcon,
   type LucideIcon,
   NetworkIcon,
-  PlusIcon,
   RefreshCwIcon,
-  RotateCcwIcon,
-  ShieldAlertIcon,
   SmartphoneIcon,
   Trash2Icon,
 } from "lucide-react";
@@ -41,7 +33,7 @@ import {
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
@@ -54,9 +46,7 @@ import {
 } from "@/components/ui/dialog";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Progress } from "@/components/ui/progress";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Separator } from "@/components/ui/separator";
 import {
   Sheet,
   SheetContent,
@@ -66,20 +56,9 @@ import {
   SheetTitle,
   SheetTrigger,
 } from "@/components/ui/sheet";
-import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
-import {
-  ASSET_SOURCE_LABEL,
-  ASSET_TYPE_LABEL,
-  type AssetCoverage,
-  type AssetLineage,
-  assetsApi,
-  COMPANY_SOURCE_LABEL,
-  type PocCandidate,
-  type PocMatchResult,
-} from "@/lib/assets-api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
 import type { Asset, Company, CompanyScopeRule } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -143,28 +122,6 @@ export default function AssetsPage() {
   const [refreshKey, setRefreshKey] = React.useState(0);
   const assetsRequestRef = React.useRef(0);
   const [rowsTab, setRowsTab] = React.useState("");
-
-  // 覆盖度（资产中枢）：顶部卡片 + 「只看未测」筛选
-  const [untestedOnly, setUntestedOnly] = React.useState(false);
-  const [coverage, setCoverage] = React.useState<AssetCoverage | null>(null);
-  const [coverageLoading, setCoverageLoading] = React.useState(false);
-
-  // 血缘（发现来源）
-  const [lineageMap, setLineageMap] = React.useState<Record<number, AssetLineage>>({});
-  const [lineageTarget, setLineageTarget] = React.useState<AssetLineage | null>(null);
-
-  // POC 联动
-  const [pocOpen, setPocOpen] = React.useState(false);
-  const [pocLoading, setPocLoading] = React.useState(false);
-  const [pocResult, setPocResult] = React.useState<PocMatchResult | null>(null);
-
-  // 批量改归属
-  const [attributeOpen, setAttributeOpen] = React.useState(false);
-  const [attributeCompany, setAttributeCompany] = React.useState("0");
-  const [attributing, setAttributing] = React.useState(false);
-
-  // 重新认领（按当前企业范围重算全部归属）
-  const [reattributing, setReattributing] = React.useState(false);
 
   // asset selection & delete
   const [selected, setSelected] = React.useState<Set<number>>(new Set());
@@ -283,26 +240,16 @@ export default function AssetsPage() {
   }, [tab]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: these controls intentionally reset server pagination.
-  React.useEffect(() => setPage(0), [tab, size, query, untestedOnly]);
+  React.useEffect(() => setPage(0), [tab, size, query]);
 
   const dslMode = query.trim() !== "";
-
-  // 「只看未测」复用同一套 DSL 语法：把 untested=true 与用户自己的查询用
-  // AND 组合。必须加括号——DSL 里 AND 比 OR 结合更紧，不加括号会把
-  // 「A OR B」的口径改掉。
-  const effectiveDsl = React.useMemo(() => {
-    const base = query.trim();
-    if (!untestedOnly) return base;
-    if (!base) return "untested=true";
-    return `(${base}) AND untested=true`;
-  }, [query, untestedOnly]);
 
   // Server-side paginated page loader for the active data tab (company tab excluded).
   // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey is an explicit manual-reload trigger.
   React.useEffect(() => {
     if (tab === "company") return;
     const request = ++assetsRequestRef.current;
-    const dsl = effectiveDsl;
+    const dsl = query.trim();
     setLoading(true);
     const offset = page * size;
     const run = async () => {
@@ -331,7 +278,7 @@ export default function AssetsPage() {
       clearTimeout(tid);
       if (assetsRequestRef.current === request) assetsRequestRef.current++;
     };
-  }, [tab, page, size, effectiveDsl, refreshKey]);
+  }, [tab, page, size, query, refreshKey]);
 
   React.useEffect(() => {
     if (tab === "company") return;
@@ -346,194 +293,6 @@ export default function AssetsPage() {
   }, [companies]);
 
   const companyName = (id?: number) => (id ? (companyById.get(id) ?? "") : "");
-
-  // 覆盖度：跟随当前标签页与 DSL（但不受「只看未测」影响——那个开关是
-  // 列表筛选，卡片要展示的是整个视图的覆盖情况）。
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey 是显式的手动刷新触发器。
-  React.useEffect(() => {
-    if (tab === "company") {
-      setCoverage(null);
-      return;
-    }
-    let cancelled = false;
-    setCoverageLoading(true);
-    assetsApi
-      .coverage({ dsl: query.trim(), type: tab })
-      .then((r) => {
-        if (!cancelled) setCoverage(r);
-      })
-      .catch(() => {
-        if (!cancelled) setCoverage(null);
-      })
-      .finally(() => {
-        if (!cancelled) setCoverageLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [tab, query, refreshKey]);
-
-  // 血缘：只取当前页的资产 id，避免全表扫描。
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey 是显式的手动刷新触发器。
-  React.useEffect(() => {
-    if (rows.length === 0) {
-      setLineageMap({});
-      return;
-    }
-    let cancelled = false;
-    assetsApi
-      .lineage({ ids: rows.map((r) => r.id) })
-      .then((r) => {
-        if (cancelled) return;
-        const map: Record<number, AssetLineage> = {};
-        for (const item of r.assets) map[item.id] = item;
-        setLineageMap(map);
-      })
-      .catch(() => {
-        if (!cancelled) setLineageMap({});
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [rows, refreshKey]);
-
-  // POC 联动：勾选的资产优先，没勾选就按当前 DSL 结果匹配。
-  const runPocMatch = React.useCallback(async () => {
-    const ids = Array.from(selected);
-    const dsl = effectiveDsl;
-    if (ids.length === 0 && !dsl) {
-      toast.error("请先勾选资产，或用 DSL 搜索限定范围");
-      return;
-    }
-    setPocOpen(true);
-    setPocLoading(true);
-    setPocResult(null);
-    try {
-      const result = await assetsApi.pocMatch({
-        asset_ids: ids.length > 0 ? ids : undefined,
-        dsl: ids.length > 0 ? undefined : dsl,
-        type: ids.length > 0 ? undefined : tab,
-        limit: 50,
-      });
-      setPocResult(result);
-      if (result.candidates.length === 0) {
-        toast.info("没有匹配的 POC 候选");
-      }
-    } catch (e) {
-      toast.error("POC 匹配失败：" + String((e as Error)?.message ?? e));
-    } finally {
-      setPocLoading(false);
-    }
-  }, [selected, effectiveDsl, tab]);
-
-  // 导出 CSV：导出当前页（或已选中的资产）。
-  const exportCsv = React.useCallback(() => {
-    const picked = selected.size > 0 ? rows.filter((r) => selected.has(r.id)) : rows;
-    if (picked.length === 0) {
-      toast.error("没有可导出的资产");
-      return;
-    }
-    const header = ["type", "domain", "root_domain", "ip", "port", "url", "technologies", "company"];
-    const lines = [header.join(",")];
-    for (const a of picked) {
-      lines.push(
-        [
-          a.type,
-          a.domain ?? "",
-          a.root_domain ?? "",
-          a.ip ?? "",
-          a.port ?? "",
-          a.url ?? "",
-          (a.technologies ?? []).join("|"),
-          a.company_id ? (companyById.get(a.company_id) ?? "") : "",
-        ]
-          .map(csvCell)
-          .join(","),
-      );
-    }
-    const blob = new Blob([`﻿${lines.join("\n")}`], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `assets-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-    toast.success(`已导出 ${picked.length} 条资产`);
-  }, [rows, selected, companyById]);
-
-  // 批量改企业归属。
-  const confirmAttribute = React.useCallback(async () => {
-    const ids = Array.from(selected);
-    if (ids.length === 0) return;
-    setAttributing(true);
-    try {
-      const res = await assetsApi.attribute(ids, Number(attributeCompany) || 0);
-      toast.success(`已更新 ${res.updated} 条资产的企业归属`);
-      setAttributeOpen(false);
-      setSelected(new Set());
-      refresh();
-    } catch (e) {
-      toast.error("改归属失败：" + String((e as Error)?.message ?? e));
-    } finally {
-      setAttributing(false);
-    }
-  }, [selected, attributeCompany, refresh]);
-
-  // 重新认领：把企业范围里声明的域名/IP 补落成资产，再按当前范围重算全部归属
-  // （人工指定的 explicit 归属不会被覆盖）。
-  const reattribute = React.useCallback(async () => {
-    setReattributing(true);
-    try {
-      const result = await api.reattributeAssets();
-      const materialized = result.assets_materialized ?? 0;
-      toast.success(
-        materialized > 0
-          ? `已按当前企业范围重新归属，并补登记 ${materialized} 条范围资产`
-          : "已按当前企业范围重新归属资产",
-      );
-      refresh();
-    } catch (e) {
-      toast.error("重新认领失败：" + String((e as Error)?.message ?? e));
-    } finally {
-      setReattributing(false);
-    }
-  }, [refresh]);
-
-  // 批量加入资产拦截（全局黑名单）：按域名 / URL / IP 生成精确规则。
-  const addIntercept = React.useCallback(async () => {
-    const picked = rows.filter((r) => selected.has(r.id));
-    if (picked.length === 0) {
-      toast.error("请先勾选资产");
-      return;
-    }
-    const rules = new Map<string, { kind: string; pattern: string }>();
-    for (const a of picked) {
-      if (a.domain) rules.set(`exact_domain:${a.domain}`, { kind: "exact_domain", pattern: a.domain });
-      else if (a.url) rules.set(`exact_url:${a.url}`, { kind: "exact_url", pattern: a.url });
-      else if (a.ip) rules.set(`exact_ip:${a.ip}`, { kind: "exact_ip", pattern: a.ip });
-    }
-    if (rules.size === 0) {
-      toast.error("选中的资产没有域名 / URL / IP，无法生成拦截规则");
-      return;
-    }
-    let created = 0;
-    let failed = 0;
-    for (const rule of rules.values()) {
-      try {
-        await api.createAssetInterceptRule({
-          enabled: true,
-          kind: rule.kind as "exact_domain" | "exact_url" | "exact_ip",
-          pattern: rule.pattern,
-          note: "从资产页批量加入",
-        });
-        created++;
-      } catch {
-        failed++;
-      }
-    }
-    if (created > 0) toast.success(`已加入 ${created} 条拦截规则`);
-    if (failed > 0) toast.warning(`${failed} 条规则创建失败`);
-  }, [rows, selected]);
 
   const tabCounts: Record<string, number> = { ...counts, company: companies.length };
   const totalAssets = Object.values(counts).reduce((a, b) => a + b, 0);
@@ -551,30 +310,6 @@ export default function AssetsPage() {
       error={dslError}
       count={dslMode ? total : undefined}
     />
-  );
-
-  // 资产表格上方的操作条：POC 联动 + 导出 CSV + 批量操作。
-  const toolbar = (
-    <div className="flex flex-wrap items-center gap-2">
-      <Button variant="outline" size="sm" onClick={() => void runPocMatch()} disabled={pocLoading}>
-        <ShieldAlertIcon className="size-3.5" /> POC 联动
-      </Button>
-      <Button variant="outline" size="sm" onClick={exportCsv}>
-        <DownloadIcon className="size-3.5" /> 导出 CSV
-      </Button>
-      <Button variant="outline" size="sm" onClick={() => setAttributeOpen(true)} disabled={selected.size === 0}>
-        <BuildingIcon className="size-3.5" /> 改归属
-      </Button>
-      <Button variant="outline" size="sm" onClick={() => void reattribute()} disabled={reattributing}>
-        <RotateCcwIcon className="size-3.5" /> 重新认领
-      </Button>
-      <Button variant="outline" size="sm" onClick={addIntercept} disabled={selected.size === 0}>
-        <BanIcon className="size-3.5" /> 加入拦截
-      </Button>
-      <span className="text-xs text-muted-foreground">
-        {selected.size > 0 ? `已选 ${selected.size} 条` : "未勾选时按当前 DSL 结果匹配"}
-      </span>
-    </div>
   );
 
   return (
@@ -595,20 +330,9 @@ export default function AssetsPage() {
           <Button variant="outline" size="sm" onClick={refresh} disabled={loading}>
             <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} /> 刷新
           </Button>
-          <RegisterAssetsDialog companies={companies} onSaved={refresh} />
           <CompanyDialog onSaved={refresh} />
         </div>
       </div>
-
-      {/* 覆盖度卡片：范围内总数 / 已测 / 未测 + 只看未测 */}
-      {tab !== "company" && (
-        <CoverageCard
-          coverage={coverage}
-          loading={coverageLoading}
-          untestedOnly={untestedOnly}
-          onUntestedOnlyChange={setUntestedOnly}
-        />
-      )}
 
       <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col gap-4">
         <div className="overflow-x-auto overflow-y-hidden">
@@ -645,12 +369,7 @@ export default function AssetsPage() {
                           <span className="font-medium">{c.name}</span>
                         </div>
                       </TableCell>
-                      <TableCell className="text-right text-sm">
-                        <div className="tabular-nums">{c.asset_count}</div>
-                        {c.asset_count === 0 ? (
-                          <div className="text-[11px] font-normal text-muted-foreground">未命中资产</div>
-                        ) : null}
-                      </TableCell>
+                      <TableCell className="text-right tabular-nums text-sm">{c.asset_count}</TableCell>
                       <TableCell>
                         {c.scope?.length ? (
                           <div className="flex flex-wrap gap-1">
@@ -700,9 +419,8 @@ export default function AssetsPage() {
         {/* 根域名 */}
         <TabsContent value="root_domain" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
-          {toolbar}
           <AssetCard
-            cols={["", "域名", "ICP 备案", "归属企业", "来源", ""]}
+            cols={["", "域名", "ICP 备案", "归属企业", ""]}
             loaded={loaded}
             total={total}
             page={page}
@@ -723,9 +441,6 @@ export default function AssetsPage() {
                 <TableCell className="text-xs">
                   {companyName(a.company_id) || <span className="text-muted-foreground">未归属</span>}
                 </TableCell>
-                <TableCell>
-                  <LineageCell lineage={lineageMap[a.id]} onOpen={setLineageTarget} />
-                </TableCell>
                 <TableCell className="w-8 pl-0">
                   <Button
                     variant="ghost"
@@ -745,9 +460,8 @@ export default function AssetsPage() {
         {/* IP */}
         <TabsContent value="ip" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
-          {toolbar}
           <AssetCard
-            cols={["", "IP", "C段", "绑定域名", "开放端口", "来源", ""]}
+            cols={["", "IP", "C段", "绑定域名", "开放端口", ""]}
             loaded={loaded}
             total={total}
             page={page}
@@ -774,9 +488,6 @@ export default function AssetsPage() {
                     mono
                   />
                 </TableCell>
-                <TableCell>
-                  <LineageCell lineage={lineageMap[a.id]} onOpen={setLineageTarget} />
-                </TableCell>
                 <TableCell className="w-8 pl-0">
                   <Button
                     variant="ghost"
@@ -796,9 +507,8 @@ export default function AssetsPage() {
         {/* 子域名 */}
         <TabsContent value="subdomain" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
-          {toolbar}
           <AssetCard
-            cols={["", "域名", "根域名", "解析类型", "解析值", "来源", ""]}
+            cols={["", "域名", "根域名", "解析类型", "解析值", ""]}
             loaded={loaded}
             total={total}
             page={page}
@@ -820,9 +530,6 @@ export default function AssetsPage() {
                 <TableCell className="max-w-xs truncate font-mono text-xs">
                   {(Array.isArray(a.record_value) ? a.record_value.join(", ") : a.record_value) || "—"}
                 </TableCell>
-                <TableCell>
-                  <LineageCell lineage={lineageMap[a.id]} onOpen={setLineageTarget} />
-                </TableCell>
                 <TableCell className="w-8 pl-0">
                   <Button
                     variant="ghost"
@@ -842,9 +549,8 @@ export default function AssetsPage() {
         {/* 应用 */}
         <TabsContent value="app" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
-          {toolbar}
           <AssetCard
-            cols={["", "应用名", "Bundle ID", "分类", "ICP 备案", "来源", ""]}
+            cols={["", "应用名", "Bundle ID", "分类", "ICP 备案", ""]}
             loaded={loaded}
             total={total}
             page={page}
@@ -864,9 +570,6 @@ export default function AssetsPage() {
                 <TableCell className="font-mono text-xs">{a.bundle_id || "—"}</TableCell>
                 <TableCell className="text-xs">{a.category || "—"}</TableCell>
                 <TableCell className="text-xs">{a.app_icp || "—"}</TableCell>
-                <TableCell>
-                  <LineageCell lineage={lineageMap[a.id]} onOpen={setLineageTarget} />
-                </TableCell>
                 <TableCell className="w-8 pl-0">
                   <Button
                     variant="ghost"
@@ -886,9 +589,8 @@ export default function AssetsPage() {
         {/* 服务 */}
         <TabsContent value="service" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
-          {toolbar}
           <AssetCard
-            cols={["", "服务", "域名", "IP", "端口", "状态码", "标题", "指纹", "认证", "来源", ""]}
+            cols={["", "服务", "域名", "IP", "端口", "状态码", "标题", "指纹", "认证", ""]}
             loaded={loaded}
             total={total}
             page={page}
@@ -963,9 +665,6 @@ export default function AssetsPage() {
                       })
                     )}
                   </TableCell>
-                  <TableCell>
-                    <LineageCell lineage={lineageMap[a.id]} onOpen={setLineageTarget} />
-                  </TableCell>
                   <TableCell className="w-8 pl-0">
                     <Button
                       variant="ghost"
@@ -986,9 +685,8 @@ export default function AssetsPage() {
         {/* 接口 */}
         <TabsContent value="endpoint" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
-          {toolbar}
           <AssetCard
-            cols={["", "方法", "完整地址", "参数", "来源", ""]}
+            cols={["", "方法", "完整地址", "参数", ""]}
             loaded={loaded}
             total={total}
             page={page}
@@ -1019,9 +717,6 @@ export default function AssetsPage() {
                     mono
                   />
                 </TableCell>
-                <TableCell>
-                  <LineageCell lineage={lineageMap[a.id]} onOpen={setLineageTarget} />
-                </TableCell>
                 <TableCell className="w-8 pl-0">
                   <Button
                     variant="ghost"
@@ -1038,52 +733,6 @@ export default function AssetsPage() {
           </AssetCard>
         </TabsContent>
       </Tabs>
-
-      {/* 血缘抽屉：点「来源」列的徽章打开 */}
-      <LineageSheet lineage={lineageTarget} onClose={() => setLineageTarget(null)} />
-
-      {/* POC 联动弹窗 */}
-      <PocMatchDialog open={pocOpen} onOpenChange={setPocOpen} loading={pocLoading} result={pocResult} />
-
-      {/* 批量改企业归属 */}
-      <Dialog open={attributeOpen} onOpenChange={setAttributeOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>批量改企业归属</DialogTitle>
-            <DialogDescription>
-              将选中的 {selected.size} 条资产改到指定企业（人工指定，后续范围重算不会覆盖）。
-            </DialogDescription>
-          </DialogHeader>
-          <FieldGroup className="py-2">
-            <Field>
-              <FieldLabel htmlFor="attr-company">目标企业</FieldLabel>
-              <Select value={attributeCompany} onValueChange={setAttributeCompany}>
-                <SelectTrigger id="attr-company" className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectGroup>
-                    <SelectItem value="0">取消归属</SelectItem>
-                    {companies.map((c) => (
-                      <SelectItem key={c.id} value={String(c.id)}>
-                        {c.name}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-            </Field>
-          </FieldGroup>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setAttributeOpen(false)} disabled={attributing}>
-              取消
-            </Button>
-            <Button onClick={() => void confirmAttribute()} disabled={attributing || selected.size === 0}>
-              {attributing ? "保存中…" : "保存"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
 
       <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
         <AlertDialogContent>
@@ -1310,25 +959,6 @@ function showScopeWarnings(warnings?: string[]) {
   }
 }
 
-// 企业范围的资产数反馈。域名/IP 规则会在保存时立刻落成资产行，所以正常情况这里
-// 不会是 0；仍然是 0 说明这次只写了 CIDR/ICP/关键词——它们只做匹配条件，不落资产。
-// 必须把原因和下一步说清楚，不能用一个 success toast 让操作员以为生效了。
-const ZERO_ASSET_HINT =
-  "（这次的范围里没有可落成资产的域名/IP：CIDR/ICP/关键词只是匹配条件；想让它有资产，请用「新增资产」贴域名/IP，或直接建任务按范围域名开测）";
-
-function toastScopeResult(message: string, assetCount?: number, hasInvalid = false) {
-  const count = typeof assetCount === "number" ? ` · 当前企业名下 ${assetCount} 个资产` : "";
-  if (assetCount === 0) {
-    toast.warning(`${message}${count}${ZERO_ASSET_HINT}`, { duration: 15000 });
-    return;
-  }
-  if (hasInvalid) {
-    toast.warning(`${message}${count}`);
-    return;
-  }
-  toast.success(`${message}${count}`);
-}
-
 function savedScopeRules(company: Company): CompanyScopeRule[] {
   return (company.scope ?? [])
     .map((scope) => ({ kind: scope.kind, value: scope.raw.trim() }))
@@ -1339,108 +969,6 @@ function savedScopeText(company: Company): string {
   return savedScopeRules(company)
     .map((scope) => scope.value)
     .join("\n");
-}
-
-// 新增资产：人给什么就记什么。域名/IP 直接建成资产（不做 DNS 解析 / HTTP 探测等
-// 自动延伸）；CIDR/ICP/关键词是企业范围规则，只有选了企业才有落点，否则明确告诉
-// 操作员「需要先选择企业」，而不是把它们悄悄丢掉。
-function RegisterAssetsDialog({ companies, onSaved }: { companies: Company[]; onSaved: () => void }) {
-  const [open, setOpen] = React.useState(false);
-  const [companyId, setCompanyId] = React.useState("0");
-  const [scopeText, setScopeText] = React.useState("");
-  const [busy, setBusy] = React.useState(false);
-  const parsedScope = React.useMemo(() => parseCompanyScopeText(scopeText), [scopeText]);
-
-  React.useEffect(() => {
-    if (!open) return;
-    setCompanyId("0");
-    setScopeText("");
-  }, [open]);
-
-  const submit = async () => {
-    if (parsedScope.rules.length === 0) {
-      toast.error("请先粘贴要入库的域名或 IP");
-      return;
-    }
-    if (parsedScope.errors.length > 0) {
-      toast.error("请修正无效的资产范围");
-      return;
-    }
-    setBusy(true);
-    try {
-      const res = await api.registerAssets(parsedScope.rules, Number(companyId) || 0);
-      const scopeNote = res.company_scope_added > 0 ? ` · 写入 ${res.company_scope_added} 条企业范围` : "";
-      toast.success(`已添加 ${res.assets.length} 个资产${scopeNote}`);
-      // 没写进去的条目必须逐条说明原因（最多列 3 条），否则操作员会以为全都入库了。
-      const notes = [
-        ...res.skipped.map((item) => `${item.kind} ${item.value}：${item.reason}`),
-        ...res.invalid.map((item) => `第 ${item.index} 条 ${item.kind || ""} ${item.value}：${item.error}`),
-      ];
-      if (notes.length > 0) {
-        const more = notes.length > 3 ? ` 等 ${notes.length} 条` : "";
-        toast.warning(`${notes.slice(0, 3).join("；")}${more}`, { duration: 12000 });
-      }
-      setOpen(false);
-      onSaved();
-    } catch (e) {
-      toast.error(`新增失败：${String((e as Error)?.message ?? e)}`);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Sheet open={open} onOpenChange={setOpen}>
-      <SheetTrigger asChild>
-        <Button variant="outline" size="sm">
-          <PlusIcon data-icon="inline-start" /> 新增资产
-        </Button>
-      </SheetTrigger>
-      <SheetContent className="w-full! max-w-none! gap-0 p-0 sm:w-[520px]! sm:max-w-[520px]!">
-        <SheetHeader className="border-b p-6">
-          <SheetTitle>新增资产</SheetTitle>
-          <SheetDescription>
-            粘贴域名或 IP 原样入库，不做 DNS 解析、HTTP 探测等自动延伸。CIDR、ICP
-            备案和关键词是企业范围规则，需要先选择企业。
-          </SheetDescription>
-        </SheetHeader>
-        <div className="flex-1 overflow-y-auto p-6">
-          <FieldGroup>
-            <Field>
-              <FieldLabel htmlFor="ra-company">归属企业</FieldLabel>
-              <Select value={companyId} onValueChange={setCompanyId}>
-                <SelectTrigger id="ra-company" className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectGroup>
-                    <SelectItem value="0">不归属（只入资产库）</SelectItem>
-                    {companies.map((c) => (
-                      <SelectItem key={c.id} value={String(c.id)}>
-                        {c.name}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-            </Field>
-            <ScopeTextEditor id="ra-scope" value={scopeText} onValueChange={setScopeText} parsed={parsedScope} />
-          </FieldGroup>
-        </div>
-        <SheetFooter className="flex-row justify-end gap-2 border-t p-4">
-          <Button variant="outline" onClick={() => setOpen(false)} disabled={busy}>
-            取消
-          </Button>
-          <Button
-            onClick={() => void submit()}
-            disabled={busy || parsedScope.rules.length === 0 || parsedScope.errors.length > 0}
-          >
-            {busy ? "保存中…" : "保存"}
-          </Button>
-        </SheetFooter>
-      </SheetContent>
-    </Sheet>
-  );
 }
 
 // 新增企业使用与任务、LLM 编辑一致的右侧抽屉。
@@ -1471,11 +999,8 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
       const res = await api.createCompany(name.trim(), parsedScope.rules);
       const added = res.scope_added ?? 0;
       const invalid = res.scope_invalid ?? 0;
-      toastScopeResult(
-        `已创建企业，添加 ${added} 条范围${invalid > 0 ? `；${invalid} 行无效` : ""}`,
-        res.asset_count,
-        invalid > 0,
-      );
+      if (invalid > 0) toast.warning(`已创建企业，添加 ${added} 条范围；${invalid} 行无效`);
+      else toast.success(`已创建企业，添加 ${added} 条范围`);
       setOpen(false);
       onSaved();
     } catch (e) {
@@ -1553,11 +1078,8 @@ function EditScopeDialog({ company, onSaved }: { company: Company; onSaved: () =
     try {
       const res = await api.updateCompanyScope(company.id, parsedScope.rules, reason);
       const errCount = res.invalid ?? 0;
-      toastScopeResult(
-        `范围已更新，共 ${res.added} 条${errCount > 0 ? `；${errCount} 行无效` : ""}`,
-        res.asset_count,
-        errCount > 0,
-      );
+      if (errCount > 0) toast.warning(`已保存；${errCount} 行无效`);
+      else toast.success(`范围已更新，共 ${res.added} 条`);
       showScopeWarnings(res.warnings);
       setOpen(false);
       onSaved();
@@ -1639,11 +1161,8 @@ function AppendScopeDialog({ company, onSaved }: { company: Company; onSaved: ()
     try {
       const res = await api.addCompanyScope(company.id, parsedScope.rules, reason);
       const errCount = res.invalid ?? 0;
-      toastScopeResult(
-        `已追加 ${res.added} 条范围${errCount > 0 ? `；${errCount} 行无效` : ""}`,
-        res.asset_count,
-        errCount > 0,
-      );
+      if (errCount > 0) toast.warning(`已保存；${errCount} 行无效`);
+      else toast.success(`已追加 ${res.added} 条范围`);
       showScopeWarnings(res.warnings);
       setOpen(false);
       onSaved();
@@ -1694,364 +1213,4 @@ function AppendScopeDialog({ company, onSaved }: { company: Company; onSaved: ()
       </DialogContent>
     </Dialog>
   );
-}
-
-// =====================================================================
-// 血缘（发现来源）
-// =====================================================================
-
-// LineageCell 是表格里的「来源」列：任务名 + 企业，多来源折叠成 +N。
-// 点一下打开完整血缘抽屉。
-function LineageCell({ lineage, onOpen }: { lineage?: AssetLineage; onOpen: (lineage: AssetLineage) => void }) {
-  if (!lineage) {
-    return <span className="text-xs text-muted-foreground">—</span>;
-  }
-  const sources = lineage.sources ?? [];
-  const first = sources[0];
-  const extra = sources.length - 1;
-  const company = lineage.company_name;
-  return (
-    <button
-      type="button"
-      className="flex max-w-[16rem] items-center gap-1 text-left"
-      onClick={() => onOpen(lineage)}
-      title="查看发现来源"
-    >
-      {first ? (
-        <Badge variant="secondary" className="max-w-[9rem] truncate text-[10px]">
-          {first.task_name}
-        </Badge>
-      ) : (
-        <Badge variant="outline" className="text-[10px] text-muted-foreground">
-          未关联任务
-        </Badge>
-      )}
-      {company ? (
-        <Badge variant="outline" className="max-w-[7rem] truncate text-[10px]">
-          {company}
-        </Badge>
-      ) : null}
-      {extra > 0 && (
-        <Badge variant="outline" className="text-[10px] text-muted-foreground">
-          +{extra}
-        </Badge>
-      )}
-    </button>
-  );
-}
-
-// LineageSheet 展示一条资产的完整血缘。
-function LineageSheet({ lineage, onClose }: { lineage: AssetLineage | null; onClose: () => void }) {
-  return (
-    <Sheet open={!!lineage} onOpenChange={(open) => !open && onClose()}>
-      <SheetContent className="w-full! max-w-none! gap-0 p-0 sm:w-[520px]! sm:max-w-[520px]!">
-        <SheetHeader className="border-b p-6">
-          <SheetTitle className="flex items-center gap-2">
-            <GitBranchIcon className="size-4" /> 发现血缘
-          </SheetTitle>
-          <SheetDescription>{lineage ? lineage.label : ""}</SheetDescription>
-        </SheetHeader>
-        {lineage ? (
-          <div className="flex-1 space-y-4 overflow-y-auto p-6">
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <LineageField label="资产类型" value={ASSET_TYPE_LABEL[lineage.type] ?? lineage.type} />
-              <LineageField label="首次发现" value={formatTime(lineage.created_at)} />
-              <LineageField label="最近出现" value={formatTime(lineage.last_seen)} />
-              <LineageField label="最后更新" value={formatTime(lineage.updated_at)} />
-              <LineageField label="归属企业" value={lineage.company_name || "未归属"} />
-              <LineageField
-                label="归属方式"
-                value={COMPANY_SOURCE_LABEL[lineage.company_source ?? ""] ?? lineage.company_source ?? "—"}
-              />
-              <LineageField label="同根域名兄弟资产" value={`${lineage.sibling_count} 条`} />
-              <LineageField label="Bundle ID" value={lineage.bundle_id || "—"} />
-            </div>
-
-            {(lineage.technologies ?? []).length > 0 && (
-              <div>
-                <p className="mb-1.5 text-xs font-medium text-muted-foreground">技术指纹</p>
-                <Chips items={lineage.technologies ?? []} />
-              </div>
-            )}
-
-            <Separator />
-
-            <div>
-              <p className="mb-2 text-xs font-medium text-muted-foreground">
-                发现任务（{lineage.sources?.length ?? 0}）
-              </p>
-              {(lineage.sources ?? []).length === 0 ? (
-                <p className="text-xs text-muted-foreground">这条资产还没有任务关联（可能是手工登记或历史数据）。</p>
-              ) : (
-                <ul className="space-y-2">
-                  {(lineage.sources ?? []).map((s) => (
-                    <li key={`${s.task_id}-${s.linked_at ?? ""}`} className="rounded-md border p-3">
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-medium">{s.task_name}</span>
-                        <Badge variant="outline" className="text-[10px]">
-                          {ASSET_SOURCE_LABEL[s.source] ?? s.source}
-                        </Badge>
-                        {s.task_status && (
-                          <Badge variant="secondary" className="text-[10px]">
-                            {s.task_status}
-                          </Badge>
-                        )}
-                      </div>
-                      {s.source_summary && <p className="mt-1 text-xs text-muted-foreground">{s.source_summary}</p>}
-                      <p className="mt-1 text-[11px] text-muted-foreground">
-                        关联时间 {formatTime(s.linked_at)}
-                        {s.source_node_id ? ` · 节点 #${s.source_node_id}` : ""}
-                      </p>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          </div>
-        ) : (
-          <div className="flex-1 p-6" />
-        )}
-        <SheetFooter className="flex-row justify-end border-t p-4">
-          <Button variant="outline" onClick={onClose}>
-            关闭
-          </Button>
-        </SheetFooter>
-      </SheetContent>
-    </Sheet>
-  );
-}
-
-function LineageField({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="rounded-md border p-2">
-      <p className="text-[11px] text-muted-foreground">{label}</p>
-      <p className="mt-0.5 truncate font-medium">{value}</p>
-    </div>
-  );
-}
-
-function formatTime(raw?: string): string {
-  if (!raw) return "—";
-  const parsed = new Date(raw);
-  if (Number.isNaN(parsed.getTime())) return raw;
-  return parsed.toLocaleString();
-}
-
-// =====================================================================
-// 覆盖度卡片
-// =====================================================================
-
-// CoverageCard 是页面顶部的覆盖度卡片：进度条 + 已测/未测 + 只看未测开关。
-function CoverageCard({
-  coverage,
-  loading,
-  untestedOnly,
-  onUntestedOnlyChange,
-}: {
-  coverage: AssetCoverage | null;
-  loading: boolean;
-  untestedOnly: boolean;
-  onUntestedOnlyChange: (v: boolean) => void;
-}) {
-  const total = coverage?.denominator ?? 0;
-  const tested = coverage?.tested ?? 0;
-  const untested = coverage?.untested ?? 0;
-  const pct = coverage?.pct != null ? Math.round(coverage.pct * 100) : 0;
-  return (
-    <Card size="sm" className="gap-3 py-3">
-      <CardHeader className="px-4">
-        <CardTitle className="text-sm">覆盖度</CardTitle>
-        <CardDescription className="text-xs">
-          {coverage
-            ? coverage.scope === "task"
-              ? "任务范围内资产的测试覆盖（已测 = 被事实锚点覆盖）"
-              : "当前视图内资产的测试覆盖（已测 = 被事实锚点覆盖）"
-            : "已测 = 被事实锚点覆盖的资产"}
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="flex flex-wrap items-center gap-4 px-4">
-        <div className="min-w-[12rem] flex-1">
-          <Progress value={pct} className={cn("h-1.5", loading && "opacity-60")} />
-          <div className="mt-1.5 flex items-center gap-3 text-xs text-muted-foreground">
-            <span>
-              已测 <span className="font-semibold tabular-nums text-foreground">{tested}</span>
-            </span>
-            <span>
-              未测 <span className="font-semibold tabular-nums text-foreground">{untested}</span>
-            </span>
-            <span>
-              共 <span className="font-semibold tabular-nums text-foreground">{total}</span>
-            </span>
-            <span className="tabular-nums">{pct}%</span>
-          </div>
-        </div>
-        <label htmlFor="coverage-untested" className="flex cursor-pointer items-center gap-2 text-xs">
-          <Switch id="coverage-untested" checked={untestedOnly} onCheckedChange={onUntestedOnlyChange} size="sm" />
-          只看未测
-        </label>
-      </CardContent>
-    </Card>
-  );
-}
-
-// =====================================================================
-// POC 联动
-// =====================================================================
-
-const SEVERITY_CLASS: Record<string, string> = {
-  critical: "bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300",
-  high: "bg-orange-100 text-orange-700 dark:bg-orange-950 dark:text-orange-300",
-  medium: "bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300",
-  low: "bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-300",
-  info: "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300",
-};
-
-const TIER_CLASS: Record<string, string> = {
-  A: "bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300",
-  B: "bg-orange-100 text-orange-700 dark:bg-orange-950 dark:text-orange-300",
-  C: "bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300",
-  D: "bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-300",
-  E: "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300",
-};
-
-// PocMatchDialog 展示指纹 → POC 的候选模板。
-//
-// 「验证」按钮把目标与模板带到 Nuclei 页面的自动匹配区：
-//   /function/nuclei/?target=<目标>&templates=<模板 id>&asset_ids=<资产 id>
-function PocMatchDialog({
-  open,
-  onOpenChange,
-  loading,
-  result,
-}: {
-  open: boolean;
-  onOpenChange: (v: boolean) => void;
-  loading: boolean;
-  result: PocMatchResult | null;
-}) {
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-4xl">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <ShieldAlertIcon className="size-4" /> POC 联动
-          </DialogTitle>
-          <DialogDescription>
-            按资产指纹（技术栈 / 标题 / 服务名）反查 Nuclei 模板，只放行 high / critical / medium 且与
-            RCE、文件上传、反序列化、命令注入、SQL 注入相关的模板。
-          </DialogDescription>
-        </DialogHeader>
-        <div className="max-h-[60vh] overflow-auto">
-          {loading ? (
-            <p className="py-10 text-center text-sm text-muted-foreground">匹配中…</p>
-          ) : !result ? (
-            <p className="py-10 text-center text-sm text-muted-foreground">暂无结果。</p>
-          ) : result.candidates.length === 0 ? (
-            <p className="py-10 text-center text-sm text-muted-foreground">
-              没有匹配的 POC 候选（模板库扫描 {result.templates_scanned} 个，命中可用类别 {result.templates_eligible}{" "}
-              个）。
-            </p>
-          ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>严重度</TableHead>
-                  <TableHead>模板</TableHead>
-                  <TableHead>命中指纹</TableHead>
-                  <TableHead>目标</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {result.candidates.map((c) => (
-                  <PocCandidateRow key={`${c.asset_id}-${c.template_id}`} candidate={c} />
-                ))}
-              </TableBody>
-            </Table>
-          )}
-        </div>
-        <DialogFooter>
-          {result && result.candidates.length > 0 && (
-            <span className="mr-auto self-center text-xs text-muted-foreground">
-              共 {result.total} 个候选
-              {result.total > result.candidates.length ? `，显示前 ${result.candidates.length} 个` : ""}
-            </span>
-          )}
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
-            关闭
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-function PocCandidateRow({ candidate }: { candidate: PocCandidate }) {
-  const href = `/function/nuclei/?${new URLSearchParams({
-    target: candidate.target,
-    templates: candidate.template_id,
-    asset_ids: String(candidate.asset_id),
-  }).toString()}`;
-  return (
-    <TableRow>
-      <TableCell>
-        <div className="flex flex-col gap-1">
-          <span
-            className={cn(
-              "inline-block w-fit rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase",
-              SEVERITY_CLASS[candidate.severity] ?? "bg-muted text-muted-foreground",
-            )}
-          >
-            {candidate.severity}
-          </span>
-          <span
-            className={cn(
-              "inline-block w-fit rounded px-1.5 py-0.5 text-[10px] font-semibold",
-              TIER_CLASS[candidate.tier] ?? "bg-muted text-muted-foreground",
-            )}
-            title={candidate.advice}
-          >
-            {candidate.tier} 级
-          </span>
-        </div>
-      </TableCell>
-      <TableCell>
-        <div className="max-w-sm">
-          <p className="truncate font-mono text-xs font-medium" title={candidate.template_id}>
-            {candidate.template_id}
-          </p>
-          <p className="truncate text-xs text-muted-foreground" title={candidate.name}>
-            {candidate.name || "—"}
-          </p>
-          <p className="truncate font-mono text-[10px] text-muted-foreground" title={candidate.tier_label}>
-            {candidate.tier_label}
-          </p>
-        </div>
-      </TableCell>
-      <TableCell>
-        <Chips items={candidate.matched ?? []} mono />
-      </TableCell>
-      <TableCell>
-        <span className="block max-w-[16rem] truncate font-mono text-xs" title={candidate.target}>
-          {candidate.target || candidate.asset_label}
-        </span>
-      </TableCell>
-      <TableCell className="text-right">
-        <Button asChild size="sm" variant="outline">
-          <Link href={href}>
-            <ShieldAlertIcon className="size-3.5" /> 验证
-          </Link>
-        </Button>
-      </TableCell>
-    </TableRow>
-  );
-}
-
-// csvCell 转义 CSV 单元格（引号 / 逗号 / 换行）。
-function csvCell(value: string | number): string {
-  const text = value == null ? "" : String(value);
-  if (/[",\n\r]/.test(text)) {
-    return `"${text.replaceAll('"', '""')}"`;
-  }
-  return text;
 }

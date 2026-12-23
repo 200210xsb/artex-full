@@ -31,18 +31,18 @@ func TestBasicAuth(t *testing.T) {
 	}{
 		{name: "未配置时完全不启用（无凭据 200）", env: "", path: "/", wantCode: 200},
 		{name: "未配置时 API 也不拦", env: "", path: "/api/devices", wantCode: 200},
-		{name: "配置后页面无凭据 401", env: "artex:200210xsb@XSB", path: "/", wantCode: 401},
-		{name: "配置后 API 无凭据 401", env: "artex:200210xsb@XSB", path: "/api/devices", wantCode: 401},
-		{name: "密码错误 401", env: "artex:200210xsb@XSB", path: "/", user: "artex", pass: "wrong", wantCode: 401},
-		{name: "用户名错误 401", env: "artex:200210xsb@XSB", path: "/", user: "admin", pass: "200210xsb@XSB", wantCode: 401},
-		{name: "正确凭据页面 200", env: "artex:200210xsb@XSB", path: "/", user: "artex", pass: "200210xsb@XSB", wantCode: 200, wantUser: "artex"},
-		{name: "正确凭据 API 200", env: "artex:200210xsb@XSB", path: "/api/devices", user: "artex", pass: "200210xsb@XSB", wantCode: 200, wantUser: "artex"},
-		{name: "白名单 health 无凭据 200", env: "artex:200210xsb@XSB", path: "/api/health", wantCode: 200},
-		{name: "白名单 apk 无凭据 200", env: "artex:200210xsb@XSB", path: "/device-agent.apk", wantCode: 200},
-		{name: "白名单 ca 无凭据 200", env: "artex:200210xsb@XSB", path: "/device-ca.pem", wantCode: 200},
-		{name: "白名单 device-bridge 无凭据 200", env: "artex:200210xsb@XSB", path: "/device-bridge", wantCode: 200},
-		{name: "白名单 ws/droid 无凭据 200", env: "artex:200210xsb@XSB", path: "/ws/droid", wantCode: 200},
-		{name: "白名单之外的前缀不放行", env: "artex:200210xsb@XSB", path: "/api/healthz", wantCode: 401},
+		{name: "配置后页面无凭据 401", env: "artex:testpass@XSB", path: "/", wantCode: 401},
+		{name: "配置后 API 无凭据 401", env: "artex:testpass@XSB", path: "/api/devices", wantCode: 401},
+		{name: "密码错误 401", env: "artex:testpass@XSB", path: "/", user: "artex", pass: "wrong", wantCode: 401},
+		{name: "用户名错误 401", env: "artex:testpass@XSB", path: "/", user: "admin", pass: "testpass@XSB", wantCode: 401},
+		{name: "正确凭据页面 200", env: "artex:testpass@XSB", path: "/", user: "artex", pass: "testpass@XSB", wantCode: 200, wantUser: "artex"},
+		{name: "正确凭据 API 200", env: "artex:testpass@XSB", path: "/api/devices", user: "artex", pass: "testpass@XSB", wantCode: 200, wantUser: "artex"},
+		{name: "白名单 health 无凭据 200", env: "artex:testpass@XSB", path: "/api/health", wantCode: 200},
+		{name: "白名单 apk 无凭据 200", env: "artex:testpass@XSB", path: "/device-agent.apk", wantCode: 200},
+		{name: "白名单 ca 无凭据 200", env: "artex:testpass@XSB", path: "/device-ca.pem", wantCode: 200},
+		{name: "白名单 device-bridge 无凭据 200", env: "artex:testpass@XSB", path: "/device-bridge", wantCode: 200},
+		{name: "白名单 ws/droid 无凭据 200", env: "artex:testpass@XSB", path: "/ws/droid", wantCode: 200},
+		{name: "白名单之外的前缀不放行", env: "artex:testpass@XSB", path: "/api/healthz", wantCode: 401},
 		{name: "非法配置不启用", env: "artex", path: "/", wantCode: 200},
 		{name: "保留空密码", env: "artex:", path: "/", user: "artex", pass: "", wantCode: 200, wantUser: "artex"},
 	}
@@ -79,7 +79,7 @@ func TestBasicAuth(t *testing.T) {
 // Basic，登录之后每个 API 调用都会 401 —— 因此 /api/* 上接受有效 JWT，且仅限
 // /api/ 前缀（页面不接受 JWT 旁路）。
 func TestBasicAuthAllowsExistingJWTSessionOnAPIOnly(t *testing.T) {
-	t.Setenv(basicAuthEnv, "artex:200210xsb@XSB")
+	t.Setenv(basicAuthEnv, "artex:testpass@XSB")
 	key := []byte("0123456789abcdef0123456789abcdef")
 	s := &Server{jwtKey: key}
 	tok, err := signJWT(key)

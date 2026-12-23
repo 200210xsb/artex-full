@@ -176,6 +176,14 @@ CREATE TABLE IF NOT EXISTS llm_records (
 );
 CREATE INDEX IF NOT EXISTS idx_llm_records_ts ON llm_records(ts);
 CREATE INDEX IF NOT EXISTS idx_llm_records_session ON llm_records(session_id);
+-- 已知缺陷（刻意未修，待确认）：按 task 查/删 llm_records 走的是
+--   WHERE COALESCE(task_id,'') = $1
+-- （见 DeleteLLMRecords、tasks.go 删任务、task_archives.go 归档导出）。
+-- 本表的索引只有 ts / session_id，该条件没有可用索引，22 万行时规划器走
+-- Parallel Seq Scan：实测读 15,595 个页（≈122MB）、扫 7.6 万行只为找 0 条。
+-- 可行的修法是建同表达式的函数索引 idx_llm_records_task(COALESCE(task_id,''))，
+-- 实测可把执行计划从 Seq Scan 变成 Bitmap Index Scan。
+-- 未实施原因：本仓 DB 层不做未经确认的索引/DDL 变更。需要时按变更流程单独提交。
 `
 
 // llmRecordsMigrate adds new columns to existing tables.

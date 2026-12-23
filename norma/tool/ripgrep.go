@@ -103,7 +103,17 @@ type ripgrepReq struct {
 // Returns ok=false when rg failed for a real reason (not "no matches"), so the
 // caller falls back to the Go implementation.
 func runWithRipgrep(rg string, r ripgrepReq, tc *ToolContext) (Result, bool) {
-	args := []string{"--color", "never"}
+	// --no-mmap：rg 默认对大文件 mmap，RSS 记的是映射页。关掉后仍有必要保留
+	// --max-filesize，因为文本文件过大时流式读同样会把内存顶上去 —— 实测目录里
+	// 那个 1.37GB 的 url_rows.json 被 -g "*.json" 命中后，只加 --no-mmap 依然冲到
+	// 3.9GB 并被 OOM 杀。
+	//
+	// 100M 这个阈值是实测选的：既能挡住 3GB 级 sqlite，又不会静默跳过正常的大
+	// 日志文件（那样模型会得到「没搜到」的错误结论）。同一目录下实测：
+	//   默认 mmap      9.2s  RSS 3.7GB（OOM 杀）
+	//   --no-mmap 100M 0.13s RSS 119MB
+	//   GNU grep       >15 分钟未完成（CPU 69%，RSS 持续涨到 1GB+）
+	args := []string{"--color", "never", "--no-mmap", "--max-filesize", "100M"}
 	if r.ignoreCase {
 		args = append(args, "-i")
 	}

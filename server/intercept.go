@@ -239,7 +239,7 @@ func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p == nil {
-		writeErr(w, 404, "not found")
+		writeErr(w, 404, "pending not found")
 		return
 	}
 	writeJSON(w, 200, p)
@@ -524,7 +524,7 @@ func (s *Server) interceptDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if detail == nil {
-		writeErr(w, 404, "not found")
+		writeErr(w, 404, "approval not found")
 		return
 	}
 	writeJSON(w, 200, detail)

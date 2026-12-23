@@ -125,42 +125,47 @@ func TestBashForegroundInline(t *testing.T) {
 	}
 }
 
-// A long-running command that exceeds its timeout is moved to the background.
-func TestBashAutoBackgroundOnTimeout(t *testing.T) {
+// 前台超时一律终止：不允许再静默转后台。
+//
+// 曾经的实现会把超时命令转入后台并给模型一句「已转后台」，于是失控的全目录
+// 扫描（grep -r 扫几十 GB 任务目录）变成永不结束的后台进程，持续吃 CPU 并
+// 撑爆内存。这条用例锁住修复后的契约：超时必须报错并回收任务。
+func TestBashTimeoutTerminates(t *testing.T) {
 	m := newTestManager(t)
 	tc := &ToolContext{Tasks: m}
 	res := runTC(t, NewBash(), tc, map[string]any{
 		"command":    "while true; do echo tick; sleep 0.1; done",
 		"timeout_ms": 300,
 	})
-	if res.IsError || !strings.Contains(res.Flatten(), "background") {
-		t.Fatalf("expected auto-background: %q (err=%v)", res.Flatten(), res.IsError)
-	}
-	tasks := m.List()
-	if len(tasks) != 1 || tasks[0].Status != TaskRunning {
-		t.Fatalf("expected 1 running task, got %+v", tasks)
-	}
-	// Stop it.
-	if r := runTC(t, NewTaskStop(), tc, map[string]any{"task_id": tasks[0].ID}); r.IsError {
-		t.Fatalf("TaskStop: %q", r.Flatten())
-	}
-	info := waitTerminal(t, m, tasks[0].ID)
-	if info.Status != TaskKilled {
-		t.Fatalf("expected killed, got %s", info.Status)
-	}
-}
-
-// sleep is on the auto-background denylist: a timed-out sleep is killed, not
-// backgrounded, and surfaces a timeout error.
-func TestBashSleepTimesOutNotBackgrounded(t *testing.T) {
-	m := newTestManager(t)
-	tc := &ToolContext{Tasks: m}
-	res := runTC(t, NewBash(), tc, map[string]any{"command": "sleep 5", "timeout_ms": 200})
 	if !res.IsError || !strings.Contains(res.Flatten(), "timed out") {
 		t.Fatalf("expected timeout error: %q (err=%v)", res.Flatten(), res.IsError)
 	}
 	if tasks := m.List(); len(tasks) != 0 {
-		t.Fatalf("timed-out sleep should be forgotten, got %d", len(tasks))
+		t.Fatalf("timed-out command should be forgotten, got %d: %+v", len(tasks), tasks)
+	}
+}
+
+// 显式 run_in_background 是第 1 层保留的唯一后台路径：必须立刻返回，
+// 且命令仍在后台运行（不是被超时终止）。
+func TestBashExplicitBackgroundSurvives(t *testing.T) {
+	m := newTestManager(t)
+	tc := &ToolContext{Tasks: m}
+	res := runTC(t, NewBash(), tc, map[string]any{
+		"command":           "sleep 30",
+		"run_in_background": true,
+	})
+	if res.IsError || !strings.Contains(res.Flatten(), "background") {
+		t.Fatalf("expected background launch: %q (err=%v)", res.Flatten(), res.IsError)
+	}
+	tasks := m.List()
+	if len(tasks) != 1 || tasks[0].Status != TaskRunning {
+		t.Fatalf("expected 1 running background task, got %+v", tasks)
+	}
+	if r := runTC(t, NewTaskStop(), tc, map[string]any{"task_id": tasks[0].ID}); r.IsError {
+		t.Fatalf("TaskStop: %q", r.Flatten())
+	}
+	if info := waitTerminal(t, m, tasks[0].ID); info.Status != TaskKilled {
+		t.Fatalf("expected killed, got %s", info.Status)
 	}
 }
 

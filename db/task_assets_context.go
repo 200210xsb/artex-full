@@ -23,19 +23,35 @@ context_tasks AS (
 
 const contextCoverageCTE = directTaskContextCTE + `,
 target AS (
-  SELECT DISTINCT a.id, a.type,
-         COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
+  -- 按 scope kind 拆成 UNION ALL：原来的「scope×asset 全量 OR 匹配」实测 3 秒级
+  --（331 条 scope × 3 万资产 ≈ 1000 万次比较）。拆开后各分支可走 assets 上的
+  -- idx_av2_company / idx_av2_root_domain / idx_av2_domain 索引；语义与 OR 等价。
+  SELECT a.id, a.type, COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
   FROM assets a
-  JOIN task_scope ts ON (
-       (ts.kind='company'     AND a.company_id = ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
-    OR (ts.kind='subdomain'   AND a.domain = ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip))
-    OR (ts.kind='icp' AND (
+  JOIN task_scope ts ON ts.kind='company' AND a.company_id = ts.company_id
+  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  UNION ALL
+  SELECT a.id, a.type, COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '')
+  FROM assets a
+  JOIN task_scope ts ON ts.kind='root_domain' AND a.root_domain = ts.domain
+  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  UNION ALL
+  SELECT a.id, a.type, COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '')
+  FROM assets a
+  JOIN task_scope ts ON ts.kind='subdomain' AND a.domain = ts.domain
+  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  UNION ALL
+  SELECT a.id, a.type, COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '')
+  FROM assets a
+  JOIN task_scope ts ON ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip)
+  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  UNION ALL
+  SELECT a.id, a.type, COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '')
+  FROM assets a
+  JOIN task_scope ts ON ts.kind='icp' AND (
          lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
          OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
-       ))
-  )
+       )
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
 	UNION
 	SELECT a.id, a.type,
@@ -73,18 +89,35 @@ context_tasks AS (
   WHERE relation.task_id=$1
 ),
 target AS (
-  SELECT DISTINCT a.id
+  -- 按 scope kind 拆成 UNION：原 OR-JOIN 在 331 条 scope × 3 万资产下会全表扫到卡死
+  -- （2026-12-14 22:09 实测卡 14 分钟、把 assets 相关 API 全堵死）。拆开后各分支走
+  -- idx_av2_company / idx_av2_root_domain / idx_av2_domain 等索引，语义与 OR 等价。
+  SELECT a.id
   FROM assets a
-  JOIN task_scope ts ON (
-       (ts.kind='company'     AND a.company_id = ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
-    OR (ts.kind='subdomain'   AND a.domain = ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain)))
-    OR (ts.kind='icp' AND (
+  JOIN task_scope ts ON ts.kind='company' AND a.company_id = ts.company_id
+  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  UNION
+  SELECT a.id
+  FROM assets a
+  JOIN task_scope ts ON ts.kind='root_domain' AND a.root_domain = ts.domain
+  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  UNION
+  SELECT a.id
+  FROM assets a
+  JOIN task_scope ts ON ts.kind='subdomain' AND a.domain = ts.domain
+  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  UNION
+  SELECT a.id
+  FROM assets a
+  JOIN task_scope ts ON ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain))
+  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  UNION
+  SELECT a.id
+  FROM assets a
+  JOIN task_scope ts ON ts.kind='icp' AND (
          lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
          OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
-       ))
-  )
+       )
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
 )`
 
@@ -210,18 +243,32 @@ context_assets AS (
   JOIN exploration_nodes en ON en.id=ea.node_id
   JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
   UNION
-  SELECT DISTINCT a.id
+  SELECT a.id
   FROM assets a
-  JOIN task_scope ts ON (
-       (ts.kind='company'     AND a.company_id=ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain=ts.domain)
-    OR (ts.kind='subdomain'   AND a.domain=ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip))
-    OR (ts.kind='icp' AND (
+  JOIN task_scope ts ON ts.kind='company' AND a.company_id=ts.company_id
+  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  UNION
+  SELECT a.id
+  FROM assets a
+  JOIN task_scope ts ON ts.kind='root_domain' AND a.root_domain=ts.domain
+  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  UNION
+  SELECT a.id
+  FROM assets a
+  JOIN task_scope ts ON ts.kind='subdomain' AND a.domain=ts.domain
+  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  UNION
+  SELECT a.id
+  FROM assets a
+  JOIN task_scope ts ON ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip)
+  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  UNION
+  SELECT a.id
+  FROM assets a
+  JOIN task_scope ts ON ts.kind='icp' AND (
          lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
          OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
-       ))
-  )
+       )
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
 )
 SELECT COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,'')

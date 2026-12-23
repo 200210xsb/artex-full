@@ -185,8 +185,13 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 	if len(blocks) == 0 {
 		return // this batch has no ≥2 connected/shared-parent block — nothing to fold (§7)
 	}
-	for _, b := range blocks {
-		c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, nil))
+	for i, b := range blocks {
+		if c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, nil)) {
+			// 预算不足：本轮就此收工，只记一条（含真实剩余块数）。
+			log.Printf("[compaction] exp=%d 预算不足（剩 %s），本轮跳过剩余 %d 块，下轮继续",
+				ts.ID(), compactionRemaining(ctx), len(blocks)-i-1)
+			return
+		}
 	}
 	// A minor may have pushed the segment count over M → merge in the same run.
 	if ad, e := ts.ActiveDigests(); e == nil && len(ad) >= c.m {
@@ -251,16 +256,32 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 	if err := ts.SupersedeDigests(stale); err != nil {
 		log.Printf("[compaction] supersede exp=%d: %v", ts.ID(), err)
 	}
-	for _, b := range toCreate {
-		c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
+	for i, b := range toCreate {
+		if c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active)) {
+			log.Printf("[compaction] exp=%d 预算不足（剩 %s），本轮跳过剩余 %d 块，下轮继续",
+				ts.ID(), compactionRemaining(ctx), len(toCreate)-i-1)
+			return
+		}
 	}
+}
+
+// compactionRemaining 返回本轮剩余预算（用于日志），无 deadline 时返回 0。
+func compactionRemaining(ctx context.Context) time.Duration {
+	if dl, ok := ctx.Deadline(); ok {
+		return time.Until(dl).Round(time.Second)
+	}
+	return 0
 }
 
 // foldBlock compresses one block and writes its digest — with a commit-time
 // liveness recheck (§ concurrency): between grouping and write the graph may have
 // changed, so any member that has since gone hot (revived) is dropped from the
 // covers set. If the block dissolves below K it is skipped.
-func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) {
+//
+// 返回 true 表示「本轮预算已不足、提前收工」——这是**轮级**状态而非块级错误，
+// 所以由调用方汇总成一条日志，而不是每个块各打一条（否则同一轮里 N 个块就是
+// N 条完全相同的噪音）。
+func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) bool {
 	// 一次压缩装不下整块：先按输入预算切块，每块单独压缩、各自记一条 digest。
 	// （旧行为是整块一次请求：上千节点 → 百万 token → provider 拒收 → 每轮重试，
 	//  在小内存机器上直接把内存和 swap 打满。）
@@ -272,8 +293,16 @@ func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *c
 		if c.blockInCooldown(ch) {
 			continue // 刚失败过，冷却期内不重试
 		}
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < compactionMinBudget {
+			return true // 预算不足是轮级状态，日志交给调用方汇总一次
+		}
 		body, err := c.compress(ctx, g, ch, nodeByID)
 		if err != nil {
+			// 预算耗尽/上下文取消 ≠ 这个块有问题：不打冷却标记，本轮直接收工。
+			if ctx.Err() != nil {
+				log.Printf("[compaction] exp=%d 本轮预算耗尽，剩余块下轮重试", ts.ID())
+				return false
+			}
 			c.markBlockFailed(ch)
 			log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), ch.Members, err)
 			continue
@@ -282,7 +311,7 @@ func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *c
 		// Re-read fresh state and drop any member that revived while we compressed.
 		fresh, _, err := loadColdGraph(ts)
 		if err != nil {
-			return
+			return false
 		}
 		freshHot := fresh.hotSet()
 		members := make([]int64, 0, len(ch.Members))
@@ -300,6 +329,7 @@ func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *c
 			log.Printf("[compaction] add digest exp=%d: %v", ts.ID(), err)
 		}
 	}
+	return false
 }
 
 // splitBlockByBudget 按单次压缩的输入字符预算把块切成若干块（贪心，尽量少切）。
@@ -547,6 +577,11 @@ const (
 	maxNodeSummaryChars = 2000
 	// failedBlockCooldown 压缩失败的块在多久内不再重试。
 	failedBlockCooldown = 30 * time.Minute
+
+	// compactionMinBudget 本轮背景压缩剩余预算低于该值时不再发起新块：
+	// 预算耗尽时发出去的请求必然瞬间失败（context deadline exceeded），既刷日志、
+	// 又会让这些其实没问题的块被打进 30 分钟冷却，越积越多。
+	compactionMinBudget = 90 * time.Second
 )
 
 // --- helpers: compression input + LLM (§4) ---

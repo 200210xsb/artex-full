@@ -20,7 +20,6 @@ import (
 	"github.com/Autumn-27/artex/enrich"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/llmhunt"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/artex/vpn"
@@ -322,13 +321,24 @@ const (
 	//   proxy  —— 强制经全局出口，例如必须隐藏源 IP、或只有出口才连得上的目标
 	settingTrafficEgressDirect = "traffic_egress_direct"
 	settingTrafficEgressProxy  = "traffic_egress_proxy"
-	settingWorkers             = "workers"
-	settingLLMRecord           = "llm_record"
+	// settingTrafficEgressVPSHosts / settingTrafficEgressVPSProxy：显式走 VPS 远程
+	// 出口的 host 名单与代理 URL（默认 socks5://127.0.0.1:1095 = ssh -D 到 VPS）。
+	// 这些 host 的请求经 VPS 出网但仍经过录制代理 → 照常落库、可绑定。
+	settingTrafficEgressVPSHosts = "traffic_egress_vps_hosts"
+	settingTrafficEgressVPSProxy = "traffic_egress_vps_proxy"
+	defaultVPSEgressProxy        = "socks5://127.0.0.1:1095"
+	settingWorkers               = "workers"
+	settingLLMRecord             = "llm_record"
 	// LLM 调用记录的存储策略。录制器每次调用都写一行（含完整 prompt），一天就能
 	// 写进几十 GB；这三个设置一起把这条曲线压平。
 	settingLLMRecordStoreRaw   = "llm_record_store_raw"       // 是否额外存原始报文（默认关）
 	settingLLMRecordsRetention = "llm_records_retention_days" // 保留天数（默认 3，0=永久保留）
 	settingLLMRecordMaxBodyKB  = "llm_record_max_body_kb"     // 单条正文保留上限 KB（默认 16）
+	// server_logs 保留天数。日志只增不删会把表撑成 llm_records 那样的隐患
+	// （项目里记录过 llm_records 涨到 45GB 把数据盘写满、PG 进崩溃循环的事故）。
+	// 默认 14 天：日志是排障第一手材料，留两周远比 3 天有用，占用却可忽略。
+	// 0 = 永久保留（运维可整体关掉）。
+	settingServerLogsRetention = "server_logs_retention_days"
 	// LLM 轮询(故障转移)。默认关闭——开启后走「全局激活配置」的 agent 在当前配置
 	// 不可用(余额不足/key 失效/限流/服务异常)时自动切到下一个配置。
 	// settingLLMPoolBindFallback 仅在轮询开启时有意义:默认关闭,即 agent/任务显式
@@ -440,9 +450,6 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := pg.EnsureLLMUsageTable(); err != nil {
 		log.Printf("[llmusage] create table: %v", err)
 	}
-	if err := pg.EnsureLLMHuntTables(); err != nil {
-		log.Printf("[llmhunt] create tables: %v", err)
-	}
 	if err := pg.EnsureVPNTable(); err != nil {
 		log.Printf("[vpn] create table: %v", err)
 	}
@@ -520,9 +527,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		m.globalProxy = strings.TrimSpace(v)
 	}
 	if m.traffic != nil {
-		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
-			log.Printf("[proxy] 全局代理 %q 无效，已忽略: %v", m.globalProxy, err)
-		}
+		m.applyGlobalProxy(m.globalProxy)
 		m.loadEgressRules(pg)
 	}
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
@@ -1007,6 +1012,52 @@ func vpnProfileID(egress string) (int64, bool) {
 	return id, true
 }
 
+// ReapplyGlobalProxy 用当前持久化的配置重新应用一次出口（含自检与降级）。
+// 供「手动自检」按钮使用：不改变配置，只重新判定一次出口是否可用——
+// 代理进程刚起来/刚挂掉这类变化，靠它就是一次刷新，不必重启服务。
+func (m *Manager) ReapplyGlobalProxy(raw string) {
+	if m.traffic == nil {
+		return
+	}
+	m.applyGlobalProxy(raw)
+}
+
+// VPSHostsForStatus / VPSProxyForStatus 回显「指定 host 走 VPS 出口」的配置，
+// 便于前端展示当前分流名单与出口地址。
+func (m *Manager) VPSHostsForStatus() string {
+	v, _, _ := m.pg.GetSetting(settingTrafficEgressVPSHosts)
+	return strings.TrimSpace(v)
+}
+
+func (m *Manager) VPSProxyForStatus() string {
+	v, ok, _ := m.pg.GetSetting(settingTrafficEgressVPSProxy)
+	if !ok || strings.TrimSpace(v) == "" {
+		return defaultVPSEgressProxy
+	}
+	return strings.TrimSpace(v)
+}
+
+// EgressDirectForStatus / EgressProxyForStatus 回显显式分流名单
+// （强制直连 / 强制走出口），空表示完全交给自动判断。
+func (m *Manager) EgressDirectForStatus() string {
+	v, _, _ := m.pg.GetSetting(settingTrafficEgressDirect)
+	return strings.TrimSpace(v)
+}
+
+func (m *Manager) EgressProxyForStatus() string {
+	v, _, _ := m.pg.GetSetting(settingTrafficEgressProxy)
+	return strings.TrimSpace(v)
+}
+
+// UpstreamStatus 回显全局出口的自检结果：配置值、是否可达、失败原因、
+// 以及是否已降级为直连。空配置（直连）也会返回，CheckedAt 为零值表示尚未探测。
+func (m *Manager) UpstreamStatus() traffic.UpstreamHealth {
+	if m.traffic == nil {
+		return traffic.UpstreamHealth{}
+	}
+	return m.traffic.UpstreamStatus()
+}
+
 // GlobalProxy returns the configured global egress proxy URL (empty = direct).
 func (m *Manager) GlobalProxy() string {
 	m.mu.RLock()
@@ -1032,13 +1083,59 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 	m.globalProxy = raw
 	m.mu.Unlock()
 	if m.traffic != nil {
-		if err := m.traffic.SetUpstreamProxy(raw); err != nil {
-			return err
-		}
+		// 必须走 applyGlobalProxy 而不是直接 SetUpstreamProxy：后者只校验 URL 语法，
+		// 会把死端口当成合法出口采纳。运行时改配置和启动时读配置要同一条路径，
+		// 否则「设置页保存成功、实际全废」这种故障只在重启后才暴露。
+		m.applyGlobalProxy(raw)
 	}
 	// Keep the browser MCP's egress in sync with the new global proxy too.
 	m.syncBrowserMCPProxy()
 	return nil
+}
+
+// applyGlobalProxy 应用全局出口，并在配了出口但探测不通时**显式降级为直连**。
+//
+// 为什么不在失效时直接采纳：出口配错（端口没在监听、容器没起来）时，若仍把
+// 每条请求都送去一个连不上的上游，agent 拿到的全是连接错误，只能绕开录制代理
+// 直发目标——流量因此不入库，漏洞页面就只剩「流量证据 0 条」。这正是本项目
+// 真实发生过的故障（global_proxy 曾指向 socks5://127.0.0.1:7890，该端口无进程）。
+//
+// 降级只影响「是否真的把流量交给上游」；配置本身仍保留在 settings 里，状态
+// 接口会回显 Configured/Reachable/Err，运维能一眼看出是配错了还是恰好抖动。
+func (m *Manager) applyGlobalProxy(raw string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		if err := m.traffic.SetUpstreamProxy(""); err != nil {
+			log.Printf("[proxy] 清空全局出口失败: %v", err)
+		}
+		// 先清状态再探测：否则上一轮的 Degraded/Err 会残留，看起来像
+		// 「已经改成直连、却还在报旧出口的错误」。
+		m.traffic.ResetUpstreamHealth()
+		m.traffic.ProbeUpstream(context.Background())
+		return
+	}
+	if err := m.traffic.SetUpstreamProxy(raw); err != nil {
+		// 连 URL 都解析不了：这一定是配置错误，直接回退直连。
+		log.Printf("[proxy] 全局代理 %q 无效，已回退直连: %v", raw, err)
+		if clearErr := m.traffic.SetUpstreamProxy(""); clearErr != nil {
+			log.Printf("[proxy] 回退直连失败: %v", clearErr)
+		}
+		m.traffic.ResetUpstreamHealth()
+		m.traffic.ProbeUpstream(context.Background())
+		return
+	}
+	h := m.traffic.ProbeUpstream(context.Background())
+	if h.Reachable {
+		log.Printf("[proxy] 全局出口 %q 自检通过", raw)
+		return
+	}
+	log.Printf("[proxy] 全局出口 %q 连不上（%s），已降级直连；请求仍会被录制，"+
+		"但需要该出口才能到达的目标会失败。请检查代理进程/端口或改系统设置。", raw, h.Err)
+	// 先记降级事实（合并写入，保留刚才的探测结果），再真正把上游摘掉。
+	m.traffic.MarkUpstreamDegraded(raw, h.Err)
+	if err := m.traffic.SetUpstreamProxy(""); err != nil {
+		log.Printf("[proxy] 降级直连失败: %v", err)
+	}
 }
 
 // loadEgressRules 从 settings 读出口分流名单并应用；缺省即空，表示不设显式
@@ -1053,6 +1150,72 @@ func (m *Manager) loadEgressRules(pg *pgdb.DB) {
 		forced = ""
 	}
 	m.traffic.SetEgressRules(direct, forced)
+	vpsHosts, _, _ := pg.GetSetting(settingTrafficEgressVPSHosts)
+	vpsProxy, okProxy, _ := pg.GetSetting(settingTrafficEgressVPSProxy)
+	if !okProxy || strings.TrimSpace(vpsProxy) == "" {
+		vpsProxy = defaultVPSEgressProxy
+	}
+	if err := m.traffic.SetVPSUpstream(vpsProxy, vpsHosts); err != nil {
+		log.Printf("[traffic] vps egress 配置无效: %v", err)
+	}
+}
+
+// VPSEgress 返回当前"指定 host 走 VPS 远程出口"的配置（proxy, hosts）。
+// hosts 为逗号/空白分隔的域名后缀；proxy 为空时回落到内置默认值。
+func (m *Manager) VPSEgress() (proxy, hosts string) {
+	hosts, _, _ = m.pg.GetSetting(settingTrafficEgressVPSHosts)
+	proxy, ok, _ := m.pg.GetSetting(settingTrafficEgressVPSProxy)
+	if !ok || strings.TrimSpace(proxy) == "" {
+		proxy = defaultVPSEgressProxy
+	}
+	return strings.TrimSpace(proxy), strings.TrimSpace(hosts)
+}
+
+// SetVPSEgress 持久化并**立即生效**地更新 VPS 分流：列出的 host 经该代理出网，
+// 但请求仍然经过本机录制代理并落库，所以能绑到 finding。
+//
+// 为什么必须有这个入口：这套配置此前只能直接写 settings 表再重启进程，而"某台
+// 主机经录制代理 TLS 失败、必须改走 VPS"恰恰是线上临时问题——等一次重启的代价
+// 就是那段时间漏洞上报没有流量证据（#923 即此）。热更新后可以边跑边加。
+func (m *Manager) SetVPSEgress(proxy, hosts string) error {
+	proxy, hosts = strings.TrimSpace(proxy), strings.TrimSpace(hosts)
+	// 先校验再落库：把一个非法代理写进 settings 会让下次启动的 setVPSUpstream
+	// 失败并整段失效，比不设置更糟。
+	if hosts != "" {
+		if proxy == "" {
+			proxy = defaultVPSEgressProxy
+		}
+		if _, err := traffic.ValidateProxyURL(proxy); err != nil {
+			return err
+		}
+	}
+	if err := m.pg.SetSetting(settingTrafficEgressVPSHosts, hosts); err != nil {
+		return err
+	}
+	if err := m.pg.SetSetting(settingTrafficEgressVPSProxy, proxy); err != nil {
+		return err
+	}
+	if m.traffic != nil {
+		return m.traffic.SetVPSUpstream(proxy, hosts)
+	}
+	return nil
+}
+
+// ClearPassthrough 清空所有"透传、不记录"的 host 标记，让它们重新走 MITM 录制。
+// 返回被清除的数量。供"这个主机为什么没有流量"时人工一键重试。
+func (m *Manager) ClearPassthrough() int {
+	if m.traffic == nil {
+		return 0
+	}
+	return m.traffic.ClearPassthrough()
+}
+
+// PassthroughHosts 返回当前处于透传（请求照常但不记录）状态的主机。
+func (m *Manager) PassthroughHosts() []traffic.PassthroughHost {
+	if m.traffic == nil {
+		return nil
+	}
+	return m.traffic.PassthroughHosts()
 }
 
 // EgressRules returns the operator's explicit egress overrides (may be empty).
@@ -2172,38 +2335,6 @@ func (t *Task) drainTriggers() []agent.TriggerEvent {
 	ev := t.pendingTriggers
 	t.pendingTriggers = nil
 	return ev
-}
-
-// llmHuntAssets 从资产库取候选主机（域名优先，其次 IP），最多 limit 个。
-//
-// 用资产库而不是扫公网：这些是平台里已经登记的资产，通常是授权范围内的；
-// 仍然只做只读探测，且目标数量受 limit 约束。
-func (m *Manager) llmHuntAssets(limit int) ([]llmhunt.Target, error) {
-	if limit <= 0 || limit > 2000 {
-		limit = 200
-	}
-	rows, err := m.pg.Query(`
-SELECT DISTINCT coalesce(nullif(domain,''), nullif(ip,'')) AS host
-FROM assets
-WHERE coalesce(nullif(domain,''), nullif(ip,'')) IS NOT NULL
-LIMIT $1`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []llmhunt.Target
-	for rows.Next() {
-		var h string
-		if err := rows.Scan(&h); err != nil {
-			continue
-		}
-		h = strings.TrimSpace(h)
-		if h == "" || strings.Contains(h, "*") {
-			continue
-		}
-		out = append(out, llmhunt.Target{Host: h, Source: "assets"})
-	}
-	return out, rows.Err()
 }
 
 // hasActiveVPNBinding 报告某 VPN profile 是否仍被**运行中**的任务绑定。

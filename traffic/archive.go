@@ -1,12 +1,15 @@
 package traffic
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -66,8 +69,33 @@ FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,i
 		return 0, err
 	}
 	defer rows.Close()
-	snapshot := ArchiveSnapshot{Version: 1}
+	// 流式写出：格式与旧版逐字节等价（{"version":1,"exchanges":[...],"blobs":[...]}），
+	// 但内存中只保留当前这一条记录，不再累积整个快照。
+	// 这样 198341 条 / 1.3GB 正文的任务不会再把进程撑到 8.8GB。
+	out, err := os.OpenFile(filepath.Join(dir, "traffic.json"), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	committed := false
+	defer func() {
+		_ = out.Close()
+		if !committed {
+			_ = os.Remove(out.Name())
+		}
+	}()
+	bw := bufio.NewWriterSize(out, 1<<20)
+	writeRaw := func(s string) error { _, e := bw.WriteString(s); return e }
+
+	// 先写对象开头与 version 字段（字段顺序与 encoding/json 的 struct 顺序一致）
+	if err := writeRaw(`{"version":1,"exchanges":[`); err != nil {
+		return 0, err
+	}
+
 	blobs := map[string]struct{}{}
+	var count int64
+	var missingBodies int64 // 正文行缺失（索引仍保留）的条数
+	var record bytes.Buffer
+	enc := json.NewEncoder(&record)
 	for rows.Next() {
 		var item ArchiveExchange
 		var legacyPath string
@@ -88,6 +116,15 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 				return 0, readErr
 			}
 			item.ReqHead, item.RespHead = string(req), string(resp)
+		} else if errors.Is(err, sql.ErrNoRows) {
+			// 索引里有这条流量，但正文行已经不存在（历史事故：106268 条孤儿行
+			// 在索引重建时正文丢失，且 legacyPath 为空，无法回退读旧版文件）。
+			// 以前这里会直接 return 裸 sql.ErrNoRows，导致**整个归档失败**：
+			// 627 重跑两次都停在 snapshot_traffic(38)，根因就是它。
+			// 归档的价值在于「留下可复核的索引」，正文缺失就留空——
+			// 丢掉这 106268 条的 host/url/status/ts 才是真正的损失。
+			// 计数上报给上层，让归档记录里能看出正文缺失的规模。
+			missingBodies++
 		} else if err != nil {
 			return 0, err
 		}
@@ -97,12 +134,59 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 				blobs[hash] = struct{}{}
 			}
 		}
-		snapshot.Exchanges = append(snapshot.Exchanges, item)
+
+		// 逗号分隔：第一条不加
+		if count > 0 {
+			if err := writeRaw(","); err != nil {
+				return 0, err
+			}
+		}
+		record.Reset()
+		if err := enc.Encode(item); err != nil {
+			return 0, err
+		}
+		// json.Encoder 末尾带换行，去掉以保持与 Marshal 输出一致
+		if _, err := bw.Write(bytes.TrimRight(record.Bytes(), "\n")); err != nil {
+			return 0, err
+		}
+		count++
+
+		// 显式释放本条正文，避免被下一轮引用拖住
+		item.ReqBody, item.RespBody = nil, nil
 	}
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
+	// 与旧实现保持一致：无 blob 时 encoding/json 会把 nil slice 写成 null（而非 []）。
+	// 这里先判断再决定写 null 还是 [，保证历史归档与本实现产出逐字节相同。
+	if len(blobs) == 0 {
+		if err := writeRaw(`],"blobs":null}`); err != nil {
+			return 0, err
+		}
+		if err := bw.Flush(); err != nil {
+			return 0, err
+		}
+		if err := out.Sync(); err != nil {
+			return 0, err
+		}
+		if err := out.Close(); err != nil {
+			return 0, err
+		}
+		committed = true
+		reportMissingBodies(missingBodies, count)
+		return count, nil
+	}
+
+	if err := writeRaw(`],"blobs":[`); err != nil {
+		return 0, err
+	}
+
+	sortedBlobs := make([]string, 0, len(blobs))
 	for hash := range blobs {
+		sortedBlobs = append(sortedBlobs, hash)
+	}
+	sort.Strings(sortedBlobs)
+	for i, hash := range sortedBlobs {
 		source, err := t.blobPath(hash)
 		if err != nil {
 			return 0, err
@@ -114,17 +198,44 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 		if err := os.WriteFile(filepath.Join(dir, "blobs", hash+".bin"), data, 0o600); err != nil {
 			return 0, err
 		}
-		snapshot.Blobs = append(snapshot.Blobs, hash)
+		if i > 0 {
+			if err := writeRaw(","); err != nil {
+				return 0, err
+			}
+		}
+		quoted, err := json.Marshal(hash)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := bw.Write(quoted); err != nil {
+			return 0, err
+		}
 	}
-	sort.Strings(snapshot.Blobs)
-	raw, err := json.Marshal(snapshot)
-	if err != nil {
+	if err := writeRaw("]}"); err != nil {
 		return 0, err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "traffic.json"), raw, 0o600); err != nil {
+	if err := bw.Flush(); err != nil {
 		return 0, err
 	}
-	return int64(len(snapshot.Exchanges)), nil
+	if err := out.Sync(); err != nil {
+		return 0, err
+	}
+	if err := out.Close(); err != nil {
+		return 0, err
+	}
+	committed = true
+	reportMissingBodies(missingBodies, count)
+	return count, nil
+}
+
+// reportMissingBodies 把「索引在、正文丢」的规模写进服务日志。
+// 这类行是历史事故的残留（106268 条），归档时必须保留索引但无法补正文；
+// 静默吞掉会让复核者误以为该流量从未被录制。
+func reportMissingBodies(missing, total int64) {
+	if missing <= 0 {
+		return
+	}
+	log.Printf("[task-archive] 流量归档：%d/%d 条有索引但正文行缺失（legacy path 为空，无法回退），已保留索引、正文留空", missing, total)
 }
 
 // ImportArchive imports only missing exchange IDs. Current hot rows always win,

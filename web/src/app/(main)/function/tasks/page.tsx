@@ -99,7 +99,6 @@ import {
 import { Input } from "@/components/ui/input";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { Label } from "@/components/ui/label";
-import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -122,13 +121,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
-import {
-  createTaskWithAgent,
-  findTaskAgent,
-  listTaskAgents,
-  type TaskAgent,
-  type TaskWithAgent,
-} from "@/lib/task-agent-api";
 import type {
   AssetInterceptRuleInput,
   ChatAttachment,
@@ -141,9 +133,7 @@ import type {
   TaskArchiveState,
   TaskCategory,
   TaskStatus,
-  VPNProfile,
 } from "@/lib/types";
-import { EgressPicker } from "@/components/vpn-egress-panel";
 import { cn } from "@/lib/utils";
 
 // fmtBytes renders a human file size for the upload manifest.
@@ -333,14 +323,6 @@ export default function TasksPage() {
   const [nowSec, setNowSec] = React.useState(() => Math.floor(Date.now() / 1000));
   const [batchControlling, setBatchControlling] = React.useState<"pause" | "resume" | null>(null);
   const [movingCategory, setMovingCategory] = React.useState(false);
-  const [taskAgents, setTaskAgents] = React.useState<TaskAgent[]>([]); // 可用的专项 agent 列表(列表徽标显示名称)
-
-  // 专项 agent 列表:任务列表里把 agent_key 显示成可读名称。
-  React.useEffect(() => {
-    listTaskAgents()
-      .then(setTaskAgents)
-      .catch(() => setTaskAgents([]));
-  }, []);
 
   React.useEffect(() => {
     const raw = getLocalStorageValue(TASK_FILTER_PREFERENCE_KEY);
@@ -1009,7 +991,6 @@ export default function TasksPage() {
                       onArchive={queueTaskArchive}
                       selected={selectedIds.has(task.id)}
                       onSelectedChange={toggleSelected}
-                      taskAgents={taskAgents}
                     />
                   ))}
                 </TableBody>
@@ -1185,9 +1166,8 @@ const TaskRow = React.memo(function TaskRow({
   onArchive,
   selected,
   onSelectedChange,
-  taskAgents,
 }: {
-  task: TaskWithAgent;
+  task: Task;
   nowSec: number;
   onDelete: (id: string, options: DeleteTaskOptions) => Promise<void>;
   onControl: (id: string, action: "pause" | "resume") => Promise<void>;
@@ -1196,7 +1176,6 @@ const TaskRow = React.memo(function TaskRow({
   onArchive: (task: Task) => Promise<void>;
   selected: boolean;
   onSelectedChange: (id: string, checked: boolean) => void;
-  taskAgents: TaskAgent[];
 }) {
   return (
     <TableRow className="group border-border/60" data-state={selected ? "selected" : undefined}>
@@ -1215,16 +1194,6 @@ const TaskRow = React.memo(function TaskRow({
           <TaskNameEditor task={task} onRename={onRename} />
           {task.active && <StarIcon className="size-4 shrink-0 fill-amber-400 text-amber-400" />}
           {taskIsPinned(task) && <PinIcon className="text-primary size-4 shrink-0" aria-label="已置顶" />}
-          {/* 专项 Agent:任务绑定了专用 agent 时,提示词会作为专项指引注入本任务的系统提示词。 */}
-          {task.agent_key && (
-            <Badge
-              variant="outline"
-              className="text-muted-foreground shrink-0"
-              title={`本任务使用专项 Agent：${task.agent_key}`}
-            >
-              {findTaskAgent(taskAgents, task.agent_key)?.name ?? task.agent_key}
-            </Badge>
-          )}
         </div>
       </TableCell>
       <TableCell className="text-muted-foreground max-w-40">
@@ -1241,20 +1210,6 @@ const TaskRow = React.memo(function TaskRow({
       </TableCell>
       <TableCell>
         <StatusBadge domain="task" value={task.status} dot />
-        {/* 出口：绑了 VPN 的任务要能一眼看到"现在从哪个 IP 出去"。 */}
-        {task.egress && (
-          <div
-            className="mt-1 flex items-center gap-1 text-[11px] text-muted-foreground"
-            title={
-              task.egress_ip
-                ? `${task.egress_label || "VPN"} · 实测出口 ${task.egress_ip}`
-                : `${task.egress_label || "VPN"} · 尚未建链`
-            }
-          >
-            <span className="truncate max-w-24">{task.egress_label || "VPN"}</span>
-            <span className="font-mono">{task.egress_ip || "—"}</span>
-          </div>
-        )}
       </TableCell>
       <TableCell className="text-muted-foreground text-center text-xs tabular-nums">
         {typeof task.goals_total === "number" && task.goals_total > 0 ? (
@@ -3127,19 +3082,12 @@ function CreateTaskSheet({
   const [sourceTaskIDs, setSourceTaskIDs] = React.useState<string[]>([]);
   const [companyIDs, setCompanyIDs] = React.useState<number[]>([]);
   const [llmProfileIDs, setLLMProfileIDs] = React.useState<string[]>([]);
-  // 出口：""=平台默认；"vpn:<id>"=该 OpenVPN。账号密码按项目填（每期不同）。
-  const [egress, setEgress] = React.useState("");
-  const [egressUser, setEgressUser] = React.useState("");
-  const [egressPass, setEgressPass] = React.useState("");
-  const [vpnProfiles, setVpnProfiles] = React.useState<VPNProfile[]>([]);
   const [creating, setCreating] = React.useState(false);
   const [timeoutMin, setTimeoutMin] = React.useState(""); // 任务级超时(分钟);空/0 = 不限时
   const [heartbeatMin, setHeartbeatMin] = React.useState("10"); // planner 心跳(分钟);默认10,下限10(与后端一致)
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // 创建时下发种子意图,worker 免等首轮 planner 直接开跑;默认关闭,走标准先规划再执行
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // 任务级资产拦截规则(仅本任务生效,不进全局表)
-  const [taskAgents, setTaskAgents] = React.useState<TaskAgent[]>([]); // 可用的专项 agent 列表
-  const [agentKey, setAgentKey] = React.useState(""); // 本任务绑定的专项 agent;空=不绑定(默认,保持原行为)
   // 方式1 文件上传:建任务前把文件暂存到 drafts/<draftId>/uploads/,拿回绝对路径追加进描述。
   const [uploading, setUploading] = React.useState(false);
   const [uploadCount, setUploadCount] = React.useState(0);
@@ -3149,7 +3097,6 @@ function CreateTaskSheet({
 
   // load LLM profiles once for the create-task profile picker.
   React.useEffect(() => {
-    api.vpnList().then((r) => setVpnProfiles(r.profiles ?? [])).catch(() => {});
     api
       .llmProfiles()
       .then(setProfiles)
@@ -3158,10 +3105,6 @@ function CreateTaskSheet({
       .companies()
       .then(setCompanies)
       .catch(() => setCompanies([]));
-    // 专项 agent 列表:创建表单里选「本次任务用哪个专用 agent」。
-    listTaskAgents()
-      .then(setTaskAgents)
-      .catch(() => setTaskAgents([]));
   }, []);
 
   // pickFiles uploads the chosen files into this draft's staging dir and appends their
@@ -3186,17 +3129,6 @@ function CreateTaskSheet({
     }
   }
 
-  // 所选企业当前有没有可认领的资产。企业范围规则只认领资产库里【已存在】的资产，
-  // 不会自动采集，所以 0 命中很常见；此时任务仍然按范围里的域名/IP 开测，但必须让
-  // 用户知道资产库是从 0 开始的，而不是以为任务没有目标。
-  const selectedCompanyAssetState = React.useMemo(() => {
-    const selected = companies.filter((company) => companyIDs.includes(company.id));
-    if (selected.length === 0) return null;
-    const empty = selected.filter((company) => (company.asset_count ?? 0) === 0).length;
-    if (empty === 0) return null;
-    return { selected: selected.length, empty };
-  }, [companies, companyIDs]);
-
   async function createTask() {
     if (!description.trim() || !goal.trim()) {
       toast.error("请填写描述与目标");
@@ -3210,7 +3142,7 @@ function CreateTaskSheet({
     try {
       const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
       const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // 下限 10min，与后端归一一致
-      await createTaskWithAgent({
+      await api.createTask({
         name: name.trim(),
         categoryId: categoryID,
         description: description.trim(),
@@ -3225,10 +3157,6 @@ function CreateTaskSheet({
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
-        agentKey, // 专项 agent;空=不绑定
-        egress,
-        vpnUsername: egressUser,
-        vpnPassword: egressPass,
       });
       toast.success("任务已创建");
       setName("");
@@ -3239,15 +3167,11 @@ function CreateTaskSheet({
       setSourceTaskIDs([]);
       setCompanyIDs([]);
       setLLMProfileIDs([]);
-      setEgress("");
-      setEgressUser("");
-      setEgressPass("");
       setTimeoutMin("");
       setHeartbeatMin("10");
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
       setInterceptRules([]);
-      setAgentKey("");
       setUploadCount(0);
       draftIdRef.current = "";
       setOpen(false);
@@ -3285,7 +3209,6 @@ function CreateTaskSheet({
               goal={goal}
               categoryID={categoryID}
               interceptRules={interceptRules}
-              agentKey={agentKey}
               selectedTemplateID={selectedTemplateID}
               onSelectedTemplateIDChange={setSelectedTemplateID}
               onApply={(template) => {
@@ -3293,8 +3216,6 @@ function CreateTaskSheet({
                 setGoal(template.goal);
                 setCategoryID(template.category_id ?? undefined);
                 setInterceptRules(template.intercept_rules ?? []);
-                // 模板级专项 agent:模板配了就自动带上,没配就不带。
-                setAgentKey(template.agent_key ?? "");
                 setUploadCount(0);
               }}
               portalContainer={sheetContentRef}
@@ -3318,27 +3239,6 @@ function CreateTaskSheet({
                 portalContainer={sheetContentRef}
               />
               <FieldDescription>可选，单个分类；用于任务列表筛选和归档，不影响 Agent 执行。</FieldDescription>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="task-agent-key">专项 Agent（可选）</FieldLabel>
-              <NativeSelect
-                id="task-agent-key"
-                className="w-full"
-                value={agentKey}
-                onChange={(e) => setAgentKey(e.target.value)}
-              >
-                <NativeSelectOption value="">默认（使用系统内置 Agent 集）</NativeSelectOption>
-                {taskAgents.map((agent) => (
-                  <NativeSelectOption key={agent.key} value={agent.key}>
-                    {agent.name || agent.key}
-                    {agent.description ? ` — ${agent.description}` : ""}
-                  </NativeSelectOption>
-                ))}
-              </NativeSelect>
-              <FieldDescription>
-                指定后，该专项 Agent 的当前提示词会作为「本次任务专项指引」追加到本任务
-                Planner / Worker / 主 Agent 的系统提示词末尾（只追加、不替换原有规则）；不选则与原来完全一致。
-              </FieldDescription>
             </Field>
             <div className="grid gap-2">
               <Label htmlFor="description">描述</Label>
@@ -3410,14 +3310,6 @@ function CreateTaskSheet({
                 创建任务时会将所选企业当前已有资产加入“测试资产”，并将域名、IP、CIDR、ICP 和企业关键词提供给 Agent
                 作为范围上下文；不会自动生成意图或强制改变执行目标。
               </FieldDescription>
-              {selectedCompanyAssetState ? (
-                <p className="text-muted-foreground text-xs">
-                  {selectedCompanyAssetState.empty === selectedCompanyAssetState.selected
-                    ? "所选企业当前 0 条资产"
-                    : `所选 ${selectedCompanyAssetState.selected} 家企业中有 ${selectedCompanyAssetState.empty} 家当前 0 条资产`}
-                  ：创建任务时会按企业范围里的域名/IP 直接开测，资产库从这里开始累积；范围规则不会自动采集资产
-                </p>
-              ) : null}
             </Field>
             <Field>
               <FieldLabel htmlFor="task-intercept-rules">任务级资产拦截 / 允许规则（可选）</FieldLabel>
@@ -3436,24 +3328,6 @@ function CreateTaskSheet({
                 portalContainer={sheetContentRef}
               />
               <FieldDescription>按列表顺序故障转移；第一项为当前配置，仅在明确额度不足时切换下一项。</FieldDescription>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="task-egress">出口</FieldLabel>
-              <EgressPicker
-                profiles={vpnProfiles}
-                egress={egress}
-                username={egressUser}
-                password={egressPass}
-                onChange={(v) => {
-                  setEgress(v.egress);
-                  setEgressUser(v.username);
-                  setEgressPass(v.password);
-                }}
-              />
-              <FieldDescription>
-                选 VPN 时，该任务的出网流量走这条隧道；隧道断开会被阻断，不会回落直连。
-                账号密码是平台按项目发的，每期不同，所以填在这里而不是出口配置里。
-              </FieldDescription>
             </Field>
 
             {/* 高级参数默认折叠:超时/心跳/首个意图,展开才占空间,常用路径保持清爽。 */}

@@ -2,7 +2,16 @@
 
 import * as React from "react";
 
-import { CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
+import {
+  AlertTriangleIcon,
+  CheckCircle2Icon,
+  CpuIcon,
+  FlaskConicalIcon,
+  KeyboardIcon,
+  RadioTowerIcon,
+  SearchIcon,
+  ShieldAlertIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -13,7 +22,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { Settings } from "@/lib/types";
+import type { EgressStatus, Settings } from "@/lib/types";
 
 import { UpdateCard } from "./_components/update-card";
 
@@ -31,6 +40,10 @@ export default function SystemSettingsPage() {
   const [savingProxy, setSavingProxy] = React.useState(false);
   const [globalProxyInput, setGlobalProxyInput] = React.useState("");
   const [savingGlobalProxy, setSavingGlobalProxy] = React.useState(false);
+  // 全局出口代理的运行时自检结果。配了一个没人监听的端口时，保存接口仍返回 200
+  // （配置确实写进去了），但所有目标请求都会失败——必须把这个结果显式摆给用户看。
+  const [egressStatus, setEgressStatus] = React.useState<EgressStatus | null>(null);
+  const [recheckingEgress, setRecheckingEgress] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
@@ -55,6 +68,7 @@ export default function SystemSettingsPage() {
     setTavilyKeySet(!!s.tavily_key_set);
     setProxyInput(s.web_search_proxy ?? "");
     setGlobalProxyInput(s.global_proxy ?? "");
+    setEgressStatus(s.egress_status ?? null);
     setPyInterp(s.python_interpreter ?? "");
     setWorkers(String(s.workers ?? 3));
     setInjectPlanner(s.constraints_inject_planner !== false);
@@ -226,10 +240,32 @@ export default function SystemSettingsPage() {
       .setSettings({ global_proxy: globalProxyInput.trim() })
       .then((s) => {
         apply(s);
-        toast.success(globalProxyInput.trim() ? "已保存全局代理" : "已清除全局代理（改为直连）");
+        // 保存成功 ≠ 代理可用：必须在这里告警，否则用户以为已经生效。
+        const es = s.egress_status;
+        if (es?.degraded) {
+          toast.error(`已保存，但代理连不上，已临时降级直连：${es.error || "未知原因"}`);
+        } else if (globalProxyInput.trim()) {
+          toast.success("已保存全局代理（自检通过）");
+        } else {
+          toast.success("已清除全局代理（改为直连）");
+        }
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
       .finally(() => setSavingGlobalProxy(false));
+  };
+
+  const recheckEgress = () => {
+    setRecheckingEgress(true);
+    api
+      .recheckEgressStatus()
+      .then((es) => {
+        setEgressStatus(es);
+        if (es.degraded) toast.error(`代理仍连不上：${es.error || "未知原因"}`);
+        else if (es.configured) toast.success("自检通过：代理可用");
+        else toast.success("当前为直连（未配置代理）");
+      })
+      .catch((e) => toast.error("自检失败：" + (e as Error).message))
+      .finally(() => setRecheckingEgress(false));
   };
 
   // Run a real "test" search ("test") against the CURRENT form values (backend +
@@ -361,6 +397,52 @@ export default function SystemSettingsPage() {
             <p className="text-muted-foreground text-xs">
               {globalProxyInput.trim() ? "已配置 · 所有目标流量经此代理出网" : "未配置 · 目标流量直连出网"}
             </p>
+            {egressStatus ? (
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                {(() => {
+                  // 三种状态：降级（配了但连不上）> 正常（配了且可达）> 直连（没配）。
+                  // 写成 if/else 而不是嵌套三元，避免 biome 的 noNestedTernary。
+                  if (egressStatus.degraded) {
+                    return (
+                      <span className="bg-destructive/10 text-destructive inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium">
+                        <AlertTriangleIcon className="size-3.5" />
+                        已降级直连 · 代理连不上
+                      </span>
+                    );
+                  }
+                  if (egressStatus.configured) {
+                    return (
+                      <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-1 font-medium text-emerald-600 dark:text-emerald-400">
+                        <CheckCircle2Icon className="size-3.5" />
+                        自检通过 · 代理可达
+                      </span>
+                    );
+                  }
+                  return (
+                    <span className="bg-muted text-muted-foreground inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium">
+                      <CheckCircle2Icon className="size-3.5" />
+                      直连（未配置代理）
+                    </span>
+                  );
+                })()}
+                {egressStatus.degraded && egressStatus.error ? (
+                  <code className="text-muted-foreground break-all">{egressStatus.error}</code>
+                ) : null}
+                {egressStatus.checked_at ? (
+                  <span className="text-muted-foreground">自检于 {egressStatus.checked_at}</span>
+                ) : null}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 px-2 text-xs"
+                  onClick={recheckEgress}
+                  disabled={recheckingEgress}
+                >
+                  {recheckingEgress ? "自检中…" : "重新自检"}
+                </Button>
+              </div>
+            ) : null}
           </CardContent>
         </Card>
 
@@ -444,8 +526,8 @@ export default function SystemSettingsPage() {
               记录代理，独立于流量捕获。
               <br />
               来源可选 <b>DuckDuckGo（ddgs）</b>（无需 Key）、<b>Brave（免费版）</b>（需填写 Brave API Key）、{" "}
-              <b>Tavily</b>（需填写 Tavily API Key）或 <b>DeepSeek</b>（复用当前 LLM 配置）。总开关关闭时，各
-              Agent 的网络搜索开关不可用。
+              <b>Tavily</b>（需填写 Tavily API Key）或 <b>DeepSeek</b>（复用当前 LLM 配置）。总开关关闭时，各 Agent
+              的网络搜索开关不可用。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">

@@ -36,6 +36,7 @@ import type {
   DeviceRow,
   DevicesResponse,
   Edge,
+  EgressStatus,
   EvidenceBodyPreview,
   ExplorationNodePage,
   ExplorationNodeQuery,
@@ -45,9 +46,9 @@ import type {
   FindingGroupsPage,
   FindingQuery,
   FindingRetest,
+  FindingsPage,
   FindingStats,
   FindingStatus,
-  FindingsPage,
   FindingTraffic,
   FindingTrafficDetail,
   IntentAsset,
@@ -78,13 +79,17 @@ import type {
   NucleiFingerprintResponse,
   NucleiMatchResponse,
   NucleiRunInput,
-  VPNListResponse,
-  VPNProfile,
-  VPNTunnelStatus,
   NucleiRunResponse,
   NucleiSearchResponse,
   NucleiStats,
   NucleiTemplateDetail,
+  OOBCapability,
+  OOBHit,
+  OOBHitDetail,
+  OOBOverview,
+  OOBPayload,
+  OOBPayloadsResponse,
+  OOBSession,
   PromptVar,
   PromptVersion,
   ProxyNode,
@@ -122,6 +127,9 @@ import type {
   TrafficResp,
   UpdateCheck,
   UsageStats,
+  VPNListResponse,
+  VPNProfile,
+  VPNTunnelStatus,
   WebshellDownloadResult,
   WebshellExecResult,
   WebshellPayloadDetail,
@@ -132,14 +140,7 @@ import type {
   WebshellUploadResult,
   WorkspaceFile,
   WorkspaceListing,
-
-  OOBCapability,
-  OOBHit,
-  OOBHitDetail,
-  OOBOverview,
-  OOBPayload,
-  OOBPayloadsResponse,
-  OOBSession,} from "@/lib/types";
+} from "@/lib/types";
 
 function getToken(): string | null {
   if (typeof window === "undefined") return null;
@@ -1596,6 +1597,9 @@ export const api = {
   // 一站式：探测指纹 → 匹配候选 → 实弹验证。页面用的是 SSE 版本。
   nucleiAutorun: (input: NucleiAutorunInput) =>
     post<NucleiAutorunResponse>("/nuclei/autorun", input),
+
+  // 重新拨一次全局出口代理，返回最新自检结果（不改配置）。用于界面上的「重新自检」。
+  recheckEgressStatus: () => post<EgressStatus>(`/settings/egress/status`, {}),
 };
 
 // FindingDiscoveryPath 是漏洞「发现路径」面板的数据结构。

@@ -15,6 +15,7 @@ import {
   ChevronRightIcon,
   ClockIcon,
   CopyIcon,
+  DatabaseIcon,
   EyeIcon,
   FileTextIcon,
   GlobeIcon,
@@ -31,6 +32,7 @@ import { toast } from "sonner";
 import { api } from "@/lib/api";
 import type {
   OOBCapability,
+  OOBExfil,
   OOBHit,
   OOBHitDetail,
   OOBOverview,
@@ -104,59 +106,6 @@ function pickSession(list: OOBSession[], prefer: string) {
 // 小部件
 // ---------------------------------------------------------------------------
 
-/**
- * 从命中里还原「外带数据」。
- *
- * 盲 XXE 的文件内容是拼在回调 URL 的 query 里回来的（/exfil?d=<文件内容>），
- * 原始命中里是 URL 编码的，多行文件几乎没法读。这里解出来直接给人看；
- * 如果内容是 base64（php_base64 那条路），顺手把解码结果也给出。
- */
-function extractExfil(hit: { path?: string; query?: string }): {
-  raw: string;
-  decoded: string | null;
-  encoding: "raw" | "base64";
-} | null {
-  const path = hit.path || "";
-  if (!path.includes("/exfil")) return null;
-  const q = hit.query || "";
-  let raw = "";
-  for (const key of ["d", "data", "file", "content"]) {
-    const m = q.match(new RegExp("(?:^|&)" + key + "=([^&]*)"));
-    if (m) {
-      raw = m[1];
-      break;
-    }
-  }
-  if (!raw && q) raw = q;
-  if (!raw) return null;
-  let text = raw;
-  try {
-    text = decodeURIComponent(raw.replace(/\+/g, " "));
-  } catch {
-    /* 不是合法百分号编码就按原样显示 */
-  }
-  // base64 判定：只由 base64 字符组成、长度是 4 的倍数、解码后是可打印内容
-  const b64 = text.replace(/\s+/g, "");
-  if (b64.length >= 8 && b64.length % 4 === 0 && /^[A-Za-z0-9+/=]+$/.test(b64)) {
-    try {
-      const bin = atob(b64);
-      let printable = true;
-      for (let i = 0; i < bin.length; i++) {
-        const c = bin.charCodeAt(i);
-        if (c === 9 || c === 10 || c === 13 || (c >= 32 && c < 127)) continue;
-        printable = false;
-        break;
-      }
-      if (printable) {
-        return { raw: text, decoded: bin, encoding: "base64" };
-      }
-    } catch {
-      /* 不是 base64 */
-    }
-  }
-  return { raw: text, decoded: null, encoding: "raw" };
-}
-
 function HelpDot({ tip }: { tip: string }) {
   return (
     <span
@@ -178,6 +127,247 @@ function LevelBadge({ level, name }: { level: number; name: string }) {
       title={name}
     >
       {short}
+    </span>
+  );
+}
+
+/** 外带数据形态 → 配色。文件内容用琥珀色（最值得看），token/json 用蓝/紫。 */
+const EXFIL_KIND_STYLE: Record<string, string> = {
+  file: "border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  json: "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300",
+  token: "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+  text: "border-slate-500/40 bg-slate-500/10 text-slate-700 dark:text-slate-300",
+};
+
+const EXFIL_KIND_LABEL: Record<string, string> = {
+  file: "文件内容",
+  json: "结构化",
+  token: "标识值",
+  text: "文本",
+};
+
+const exfilKindStyle = (kind: string | undefined) => EXFIL_KIND_STYLE[kind ?? ""] ?? EXFIL_KIND_STYLE.text;
+
+const exfilSummary = (e: OOBExfil) => {
+  const s = (e.decoded ?? "").replace(/\s+/g, " ").trim();
+  return s.length > 60 ? `${s.slice(0, 60)}…` : s;
+};
+
+/**
+ * 列表里的「带数据」徽标。没有外带数据时**什么都不渲染**——
+ * 实测 294 条外部扫描来访没有数据，不该多出任何视觉噪音。
+ */
+function ExfilBadge({ exfil }: { exfil?: OOBExfil }) {
+  if (!exfil?.present) return null;
+  return (
+    <span
+      className={cn(
+        "inline-flex shrink-0 items-center gap-1 rounded border px-1 py-0.5 text-[10px] leading-none",
+        exfilKindStyle(exfil.kind),
+      )}
+      title={`带回数据（来自 ${exfil.source ?? "?"}，${exfil.decoded?.length ?? 0} 字）：${exfilSummary(exfil)}`}
+    >
+      <DatabaseIcon className="size-2.5" />
+      带数据
+    </span>
+  );
+}
+
+/** 详情里的外带数据区块：人点开命中，第一眼要看到的就是它。 */
+function ExfilPanel({ exfil }: { exfil?: OOBExfil }) {
+  if (!exfil?.present) return null;
+  const body = exfil.decoded ?? exfil.raw ?? "";
+  const copy = () => {
+    void navigator.clipboard?.writeText(body).then(
+      () => toast.success("外带数据已复制"),
+      () => toast.error("复制失败"),
+    );
+  };
+  return (
+    <div className="shrink-0 border-b bg-muted/20 px-3 py-2">
+      <div className="mb-1 flex items-center gap-1.5">
+        <DatabaseIcon className="size-3 text-muted-foreground" />
+        <span className="text-[11px] font-semibold">带回来的数据</span>
+        <span className={cn("rounded border px-1 py-0.5 text-[10px] leading-none", exfilKindStyle(exfil.kind))}>
+          {EXFIL_KIND_LABEL[exfil.kind ?? ""] ?? "文本"}
+        </span>
+        {exfil.looks_like_file ? (
+          <span className="rounded border border-amber-500/50 bg-amber-500/10 px-1 py-0.5 text-[10px] leading-none text-amber-700 dark:text-amber-300">
+            像文件内容
+          </span>
+        ) : null}
+        <span className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground">
+          {exfil.source ?? "-"}
+          {exfil.encoding ? ` · ${exfil.encoding}` : ""}
+          {` · ${body.length} 字`}
+        </span>
+        <button
+          onClick={copy}
+          className="shrink-0 rounded p-1 text-muted-foreground hover:text-foreground"
+          title="复制外带数据"
+        >
+          <CopyIcon className="size-3" />
+        </button>
+      </div>
+      <pre className="scrollbar-thin max-h-40 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/40 p-2 font-mono text-[11px] leading-relaxed">
+        {body}
+      </pre>
+    </div>
+  );
+}
+
+// 协议徽标：把监听器判定的协议显示出来。
+// 颜色按「这个协议说明了什么」分组，而不是随便上色：
+//   · http  —— 常规回连，中性色
+//   · 其它协议 —— 说明这条流量不是标准 HTTP，最值得复核（gopher 打 Redis、
+//     LDAP 外带、SMTP 注入等），用琥珀色提示"不是普通请求"
+//   · 空 —— 升级前的老数据，显示「—」而不是假装有值
+const PROTO_STYLE: Record<string, string> = {
+  http: "border-border bg-muted/50 text-muted-foreground",
+  // https 用绿色：它是"加密回连"，和明文 http 在复核时的含义完全不同，
+  // 必须一眼能分开，不能都显示成灰色。
+  https: "border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
+  tls: "border-violet-500/40 bg-violet-500/10 text-violet-600 dark:text-violet-400",
+  ldap: "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400",
+  redis: "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400",
+  smtp: "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400",
+  mysql: "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400",
+  tcp: "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400",
+};
+
+/**
+ * FTP 命中的「归属」提示条。
+ *
+ * 为什么需要：FTP 经 VPS 转发隧道进来，TCP peer 恒为 127.0.0.1。
+ * 面板若只显示 127.0.0.1，复核者（和 SRC 审核）会以为"来源是自己的机器"，
+ * 这与事实相反 —— 127.0.0.1 只是隧道入口。
+ *
+ * 真正的归属证据有两处，这里都点出来：
+ *   · 目标自己写进 EPRT/PORT 的内网地址（命令行里就带着，已解析进 headers）
+ *   · 目标发起连接的出口 IP（要去看 VPS 侧转发日志，本面板拿不到）
+ *
+ * 只在 FTP 命中且确有归属信息时渲染，其余情况完全不出现，不占版面。
+ */
+function FtpAttribution({
+  headers,
+  remoteIp,
+  method,
+  scheme,
+}: {
+  headers?: Record<string, unknown>;
+  remoteIp?: string;
+  method?: string;
+  scheme?: string;
+}) {
+  const h = headers || {};
+  // 只在 FTP 通道上解释归属。
+  // HTTP/HTTPS 的真实 IP 来自 nginx 的 X-Forwarded-For / X-Real-IP，本来就是准的，
+  // 不需要也不应该套用 FTP 的说法 —— 早先版本对所有协议都渲染，
+  // 结果对一条 GET 命中声称"经 PROXY protocol 传递"，技术依据是错的。
+  const isFtp = (method || "").toUpperCase() === "FTP" || (scheme || "").toLowerCase() === "ftp";
+  const targetIp = typeof h["FTP-Target-Internal-IP"] === "string" ? h["FTP-Target-Internal-IP"] : "";
+  const targetPort = h["FTP-Target-Internal-Port"];
+  const scope = typeof h["FTP-Peer-Scope"] === "string" ? h["FTP-Peer-Scope"] : "";
+  const ip = (remoteIp || "").trim();
+  const isLoopback = ip === "127.0.0.1" || ip === "::1" || ip === "";
+  const hasRealIp = !isLoopback;
+  const isTunnelEntry = scope.includes("tunnel-entry");
+  // 升级前的历史数据：归属字段全空。这类记录要显式说明"当时没记"，
+  // 而不是什么都不显示（旧版这里 return null，导致情形 2 成为死代码）。
+  if (!isFtp) return null;
+  if (isLoopback && !targetIp && !scope) {
+    // 就是历史数据：给一句解释，不返回 null
+    return (
+      <div className="shrink-0 border-b bg-amber-500/5 px-3 py-1.5 text-[10px] leading-relaxed">
+        <span className="font-medium text-amber-600 dark:text-amber-400">归属说明</span>
+        <span className="ml-1.5 text-muted-foreground">
+          该条落库时<strong className="text-foreground">尚未记录真实来源</strong>
+          （升级前的历史数据），IP 列显示的是隧道入口。可参照同一会话的 HTTP 命中取真实出口。
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="shrink-0 border-b bg-amber-500/5 px-3 py-1.5 text-[10px] leading-relaxed">
+      <span className="font-medium text-amber-600 dark:text-amber-400">归属说明</span>
+
+      {/* 情形 1：拿到了真实来源 IP —— 最有力的证据，优先展示 */}
+      {hasRealIp ? (
+        <span className="ml-1.5 text-muted-foreground">
+          发起方真实来源 IP{" "}
+          <code className="rounded bg-muted px-1 font-mono font-medium text-foreground">{ip}</code>
+          （由转发器经 <strong className="text-foreground">PROXY protocol</strong> 传递），即「谁连了我们」。
+        </span>
+      ) : null}
+
+      {/* 情形 3：回环 + 有 scope = 走了无 PROXY 的路径 */}
+      {!hasRealIp && isTunnelEntry ? (
+        <span className="ml-1.5 text-muted-foreground">
+          来源 IP{" "}
+          <code className="rounded bg-muted px-1 font-mono">{ip || "127.0.0.1"}</code>{" "}
+          只是<strong className="text-foreground">隧道入口</strong>，真实来源未捕获（该路径未启用 PROXY 头）。
+        </span>
+      ) : null}
+
+      {targetIp ? (
+        <span className="ml-1.5 text-muted-foreground">
+          目标自行声明的内网地址{" "}
+          <code className="rounded bg-muted px-1 font-mono text-foreground">
+            {targetIp}
+            {targetPort ? `:${String(targetPort)}` : ""}
+          </code>
+          （来自其 EPRT/PORT 命令），是「谁被读了」的旁证。
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+function ProtoBadge({
+  proto,
+  scheme,
+  rawLen,
+  detail,
+}: {
+  proto?: string;
+  scheme?: string;
+  rawLen?: number;
+  detail?: string;
+}) {
+  const protoLower = (proto || "").toLowerCase();
+  const schemeLower = (scheme || "").toLowerCase();
+  // 显示哪个？
+  //   · scheme=https：目标用 TLS 连进来，raw 是解密后的明文（proto 恒为 http）。
+  //     此时显示 https，否则用户会以为目标走的是明文。
+  //   · 其它情况显示 proto（可能是 redis / ldap / tcp / http）。
+  //   · FTP 的 scheme 与 proto 都是 ftp，走下面的 proto 分支即可。
+  const p = schemeLower === "https" ? "https" : protoLower;
+  if (!p) {
+    // 老数据没有协议信息，明确显示「—」，不要留白让人猜
+    return <span className="text-[10px] text-muted-foreground">—</span>;
+  }
+  // 传输层与报文协议是两个维度，tooltip 里都写出来，避免只看徽标误判。
+  const tip = [
+    `协议：${p}`,
+    schemeLower && protoLower && schemeLower !== protoLower
+      ? `传输层：${schemeLower}　报文：${protoLower}`
+      : "",
+    schemeLower === "https" ? "（TLS 在入口终止，报文为解密后内容）" : "",
+    rawLen ? `原始报文：${rawLen} B` : "",
+    detail ? `判定依据：${detail}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return (
+    <span
+      title={tip}
+      className={cn(
+        "inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase leading-none",
+        PROTO_STYLE[p] ?? PROTO_STYLE.tcp,
+      )}
+    >
+      {p}
     </span>
   );
 }
@@ -255,6 +445,8 @@ export default function OOBPage() {
   const [payloads, setPayloads] = React.useState<OOBPayload[]>([]);
   const [payloadWarn, setPayloadWarn] = React.useState("");
   const [detail, setDetail] = React.useState<OOBHitDetail | null>(null);
+  // 详情区的当前视图。默认「原始报文」，因为复核漏洞时人最先要看原文。
+  const [detailView, setDetailView] = React.useState<"raw" | "headers" | "body">("raw");
   const [detailLoading, setDetailLoading] = React.useState(false);
   const [tab, setTab] = React.useState<"ledger" | "capability" | "payloads" | "probe">("ledger");
   const [pollMs, setPollMs] = React.useState(3000);
@@ -327,6 +519,9 @@ export default function OOBPage() {
   }, [pollMs, sid, loadSession]);
 
   const openDetail = async (hitId: number) => {
+    // 每次点开新的一条都回到「原始报文」：人点开一条，想看的就是这条的原文，
+    // 而不是继承上一条停留的视图（那会让人以为报文是空的）。
+    setDetailView("raw");
     setDetailLoading(true);
     try {
       const d = await api.oobHit(hitId);
@@ -652,6 +847,8 @@ export default function OOBPage() {
                             <th className="w-[96px] shrink-0 px-2">来源</th>
                             <th className="w-[128px] shrink-0 px-2">来源 IP</th>
                             <th className="w-[96px] shrink-0 px-2">变体</th>
+                            <th className="w-[64px] shrink-0 px-2">协议</th>
+                            <th className="w-[76px] shrink-0 px-2">数据</th>
                             <th className="min-w-0 px-2">请求路径</th>
                             <th className="w-[132px] shrink-0 px-2">客户端</th>
                           </tr>
@@ -675,6 +872,17 @@ export default function OOBPage() {
                                 <span className="rounded bg-muted/60 px-1 font-mono text-[10px] text-muted-foreground">
                                   {h.variant || "—"}
                                 </span>
+                              </td>
+                              <td className="px-2">
+                                <ProtoBadge
+                                  proto={h.proto}
+                                  scheme={h.scheme}
+                                  rawLen={h.raw_len}
+                                  detail={h.proto_detail}
+                                />
+                              </td>
+                              <td className="px-2">
+                                <ExfilBadge exfil={h.exfil} />
                               </td>
                               <td className="max-w-0 px-2">
                                 <div
@@ -710,44 +918,80 @@ export default function OOBPage() {
                           ×
                         </button>
                       </div>
-                      <div className="scrollbar-thin grid min-h-0 flex-1 grid-cols-2 gap-0 overflow-hidden">
-                        <div className="min-h-0 overflow-y-auto border-r p-3">
-                          <p className="mb-1 text-[10px] font-medium text-muted-foreground">Headers</p>
-                          <pre className="whitespace-pre-wrap font-mono text-[10px] leading-relaxed">
-                            {JSON.stringify(detail.headers, null, 2)}
-                          </pre>
-                        </div>
-                        <div className="min-h-0 overflow-y-auto p-3">
-                          <p className="mb-1 text-[10px] font-medium text-muted-foreground">Body</p>
-                          <pre className="whitespace-pre-wrap font-mono text-[10px] leading-relaxed">
-                            {detail.body || "（空）"}
-                          </pre>
-                          {(() => {
-                            const ex = extractExfil(detail.hit);
-                            if (!ex) return null;
-                            return (
-                              <div className="mt-3">
-                                <p className="mb-1 flex items-center gap-1 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
-                                  外带数据（盲 XXE 取回的原文）
-                                  <HelpDot tip="文件内容是拼在回调 URL 的 query 里回来的，这里已做 URL 解码；base64 的同时给出解码结果。" />
-                                </p>
-                                <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded border border-emerald-500/30 bg-emerald-500/5 p-2 font-mono text-[10px] leading-relaxed">
-                                  {ex.raw}
-                                </pre>
-                                {ex.decoded !== null ? (
-                                  <>
-                                    <p className="mb-1 mt-2 text-[10px] font-medium text-muted-foreground">
-                                      base64 解码后
-                                    </p>
-                                    <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded border p-2 font-mono text-[10px] leading-relaxed">
-                                      {ex.decoded}
-                                    </pre>
-                                  </>
-                                ) : null}
-                              </div>
-                            );
-                          })()}
-                        </div>
+                      <FtpAttribution
+                        headers={detail.headers as Record<string, unknown>}
+                        remoteIp={detail.hit.remote_ip}
+                        method={detail.hit.method}
+                        scheme={detail.hit.scheme}
+                      />
+                      <ExfilPanel exfil={detail.hit.exfil} />
+                      {/* 三视图切换。默认停在「原始报文」——复核漏洞时最先看的是原文。 */}
+                      <div className="flex h-7 shrink-0 items-center gap-1 border-b px-3">
+                        {([
+                          ["raw", "原始报文"],
+                          ["headers", "Headers"],
+                          ["body", "Body"],
+                        ] as const) .map(([k, label]) => (
+                          <button
+                            key={k}
+                            onClick={() => setDetailView(k)}
+                            className={cn(
+                              "rounded px-2 py-0.5 text-[10px] transition-colors",
+                              detailView === k
+                                ? "bg-muted font-medium text-foreground"
+                                : "text-muted-foreground hover:text-foreground",
+                            )}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                        {detailView === "raw" && (detail.raw || detail.hit.raw) ? (
+                          <button
+                            onClick={() => {
+                              void navigator.clipboard
+                                .writeText(detail.raw || detail.hit.raw || "")
+                                .then(() => toast.success("原始报文已复制"))
+                                .catch(() => toast.error("复制失败"));
+                            }}
+                            className="ml-auto rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:text-foreground"
+                            title="把原始报文复制到剪贴板"
+                          >
+                            复制
+                          </button>
+                        ) : null}
+                        {detailView === "raw" ? (
+                          <span className="ml-1 shrink-0 font-mono text-[10px] text-muted-foreground">
+                            {(detail.raw || detail.hit.raw || "").length} B
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="scrollbar-thin min-h-0 flex-1 overflow-hidden">
+                        {detailView === "raw" ? (
+                          <div className="h-full overflow-y-auto p-3">
+                            {detail.raw || detail.hit.raw ? (
+                              <pre className="whitespace-pre-wrap break-all font-mono text-[10px] leading-relaxed">
+                                {detail.raw || detail.hit.raw}
+                              </pre>
+                            ) : (
+                              <p className="py-6 text-center text-[10px] text-muted-foreground">
+                                这条回连没有留存原始报文（升级前的历史数据）。
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="grid h-full min-h-0 grid-cols-2 gap-0">
+                            <div className="min-h-0 overflow-y-auto border-r p-3">
+                              <pre className="whitespace-pre-wrap font-mono text-[10px] leading-relaxed">
+                                {JSON.stringify(detail.headers, null, 2)}
+                              </pre>
+                            </div>
+                            <div className="min-h-0 overflow-y-auto p-3">
+                              <pre className="whitespace-pre-wrap font-mono text-[10px] leading-relaxed">
+                                {detail.body || "（空）"}
+                              </pre>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     </div>
                   ) : null}

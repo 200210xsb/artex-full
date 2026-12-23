@@ -383,7 +383,10 @@ func TestSideTaskArchiveVersions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if archive.FormatVersion != 3 || archive.DataCounts["side_question_sessions"] != 2 || archive.DataCounts["side_question_requests"] != 2 {
+			// 版本号跟着 TaskArchiveFormatVersion 走，不再写死字面量：
+			// 常量从 3 升到 4 之后，写死 3 的断言会把一个正确的快照判成「缺内容」。
+			// 本测试关心的是「侧问两张表确实进了快照」，版本号只需与当前格式一致。
+			if archive.FormatVersion != TaskArchiveFormatVersion || archive.DataCounts["side_question_sessions"] != 2 || archive.DataCounts["side_question_requests"] != 2 {
 				t.Fatalf("missing side archive: %+v", archive.DataCounts)
 			}
 			if err = d.CompleteTaskArchive(job.ID, archive, "/tmp/side-fixture.tar.zst", "fixture", 1, 1); err != nil {

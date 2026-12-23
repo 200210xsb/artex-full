@@ -215,6 +215,22 @@ func NewProvider(cfg Config) (Provider, error) {
 // http.DefaultTransport so it keeps the standard timeouts and connection pool.
 func defaultHTTPClient(proxy string) (*http.Client, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	// 上游挂起保护：没有这层，一个「连上了但一直不回数据」的网关会把
+	// 调用方的 goroutine 永久阻塞（worker 永久损失，任务看似运行实则零产出）。
+	// ResponseHeaderTimeout 只约束「等响应头」，不会打断已经开始的流式正文。
+	tr.ResponseHeaderTimeout = llmResponseHeaderTimeout
+	tr.TLSHandshakeTimeout = llmTLSHandshakeTimeout
+	tr.IdleConnTimeout = llmIdleConnTimeout
+	// 连接复用：默认 MaxIdleConnsPerHost=2，对"单网关 + 高并发"的 LLM 调用太少，
+	// 会造成大量 TIME_WAIT（实测峰值 767，ulimit -n 只有 1024）。
+	// 连接复用：默认 MaxIdleConnsPerHost=2，对"单网关 + 高并发"的 LLM 调用太少，
+	// 会造成大量 TIME_WAIT（实测峰值 767，ulimit -n 只有 1024）。
+	if tr.MaxIdleConnsPerHost < 16 {
+		tr.MaxIdleConnsPerHost = 16
+	}
+	if tr.MaxIdleConns < 256 {
+		tr.MaxIdleConns = 256
+	}
 	if proxy == "" {
 		tr.Proxy = http.ProxyFromEnvironment
 		return &http.Client{Transport: tr}, nil

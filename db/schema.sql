@@ -343,6 +343,15 @@ CREATE INDEX IF NOT EXISTS idx_act_result_usage ON activity(exploration_id)
     INCLUDE (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
     WHERE kind='result';
 CREATE INDEX IF NOT EXISTS idx_act_latest ON activity(exploration_id, created_at DESC);
+-- 仪表盘「全局按天 token 聚合」(GET /api/tokens/daily → TokenDailyAll) 与上两类
+-- 反着来：它不带 exploration_id，跨全部任务按 created_at 过滤后按天 SUM 三列。
+-- 上一条 idx_act_result_usage 的键是 exploration_id，帮不上时间范围，只能回表
+-- 逐行判 created_at —— 实测 169ms（15278 行，回表 12911 个堆块）。
+-- 这条把 created_at 放到键上、被 SUM 的列放进 INCLUDE，聚合成纯索引扫描：
+-- 实测 12ms，Heap Fetches: 0。
+CREATE INDEX IF NOT EXISTS idx_act_result_daily ON activity(created_at)
+    INCLUDE (input_tokens, output_tokens, cache_read_tokens)
+    WHERE kind='result';
 
 -- main_sessions records the resettable main-agent conversation segments of a task.
 -- Segment 0 (the original session) is implicit and never stored; this table holds

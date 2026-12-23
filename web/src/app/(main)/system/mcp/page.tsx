@@ -32,7 +32,6 @@ type FormState = {
   url: string;
   env: string;
   insecure: boolean;
-  description: string;
 };
 const emptyForm: FormState = {
   name: "",
@@ -42,7 +41,6 @@ const emptyForm: FormState = {
   url: "",
   env: "",
   insecure: false,
-  description: "",
 };
 
 export default function MCPPage() {
@@ -119,7 +117,6 @@ export default function MCPPage() {
       url: s.url ?? "",
       env: envToText(s.env),
       insecure: s.insecure ?? false,
-      description: s.description ?? "",
     });
     setTab("config");
     setOpen(true);
@@ -161,7 +158,6 @@ export default function MCPPage() {
               args: [] as string[],
               env: parseEnv(form.env), // 远程模式下 env 即请求头
               insecure: form.insecure,
-        description: form.description.trim(),
             }
           : {
               transport: "stdio" as const,
@@ -270,16 +266,6 @@ export default function MCPPage() {
             onChange={(e) => setF({ name: e.target.value })}
           />
         </div>
-        <div className="grid gap-2">
-          <Label htmlFor="m-desc">说明（这个 MCP 是干什么的）</Label>
-          <Input
-            id="m-desc"
-            placeholder="例如：漏洞模板扫描（nuclei），跑 POC 验证与批量探测"
-            value={form.description}
-            onChange={(e) => setF({ description: e.target.value })}
-          />
-          <p className="text-muted-foreground text-xs">列表里直接显示，省得靠名字猜要不要开。</p>
-        </div>
         {form.transport === "stdio" ? (
           <>
             <div className="grid gap-2">
@@ -337,10 +323,6 @@ export default function MCPPage() {
             value={form.env}
             onChange={(e) => setF({ env: e.target.value })}
           />
-          <p className="text-muted-foreground text-xs">
-            密钥类字段（名字里带 KEY / TOKEN / SECRET / PASSWORD / AUTH 的）不会回显，
-            显示为占位符。占位符原样保存即表示保持原值；要换密钥就把那一行整个改成新值。
-          </p>
         </div>
       </div>
     );
@@ -426,9 +408,6 @@ export default function MCPPage() {
             </CardHeader>
             <CardContent className="grid gap-3">
               <p className="text-muted-foreground text-sm">
-                {s.description?.trim() || "（没有填写说明）"}
-              </p>
-              <p className="text-muted-foreground text-xs">
                 {s.tools && s.tools.length > 0 ? `${s.tools.length} 个工具` : "尚未发现工具"}
               </p>
               <div className="grid gap-2" onClick={(e) => e.stopPropagation()}>

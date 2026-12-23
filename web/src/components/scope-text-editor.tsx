@@ -8,6 +8,8 @@ import { Textarea } from "@/components/ui/textarea";
 import type { ParsedCompanyScopeText } from "@/lib/company-scope";
 import type { CompanyScopeKind } from "@/lib/types";
 
+// 子域名与根域名是两个不同的入库类型（后端按 kind 回写 assetType=subdomain），
+// 所以这里必须分别给出标签，否则用户分不清自己贴的是根域名还是某个子域名。
 const SCOPE_KIND_LABELS: Record<CompanyScopeKind, string> = {
   domain: "根域名",
   subdomain: "子域名",

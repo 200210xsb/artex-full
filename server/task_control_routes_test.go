@@ -33,9 +33,15 @@ func TestWorkerControlRoutes(t *testing.T) {
 	}
 
 	// The single-worker route is still registered and reaches its JSON handler.
+	//
+	// 断言的是「路由存在且到达 handler」，不是具体文案：handler 回的必然带 error
+	// 且**不是**兜底的 no_route 标记。原先直接匹配英文 "task not found"，
+	// 那只是 writeErr 当时的输出形式；writeErr 统一中文化后该串变成"任务不存在"，
+	// 若继续匹配英文，这条测试就变成在锁死文案而非保护路由注册。
 	single := request("/api/tasks/missing/intents/1/control")
-	if single.Code != http.StatusNotFound || !strings.Contains(single.Body.String(), `"error":"task not found"`) {
-		t.Fatalf("single control route unavailable: status=%d body=%s", single.Code, single.Body.String())
+	body := single.Body.String()
+	if single.Code != http.StatusNotFound || !strings.Contains(body, `"error"`) || strings.Contains(body, `"no_route"`) {
+		t.Fatalf("single control route unavailable: status=%d body=%s", single.Code, body)
 	}
 
 	// The former batch route must fall through the mux instead of reaching a task handler.

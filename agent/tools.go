@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 
@@ -1273,6 +1274,22 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if msg := guardVulnGoal(goalNode, evidenceNode); msg != "" {
 				return actool.Errorf(msg), nil
 			}
+			// 新开目标不能拿旧漏洞交差：2026-12-18 新增的 SQLi/SSRF 目标被规划者用
+			// #813(11-24) / #787(11-23) 这两条早就存在、且已经证明过其它目标的漏洞直接
+			// 标记 met，用户看不到任何新产出。漏洞类目标必须由「目标创建之后新登记」
+			// 且「尚未用于证明其他目标的漏洞」来证明。
+			if goalVulnClass(goalNode) != "" && evidenceNode.Kind == db.KindFinding {
+				if !evidenceNode.CreatedAt.After(goalNode.CreatedAt) {
+					return actool.Errorf("漏洞类目标只能用该目标创建之后新登记的漏洞证明；当前证据是目标创建之前就存在的旧漏洞，请先产出新的复现/漏洞条目再证明目标"), nil
+				}
+				if edges, err := t.ts.EdgesTouching([]int64{ev}); err == nil {
+					for _, e := range edges {
+						if e.From == ev && e.Rel == db.RelProves && e.To != goal {
+							return actool.Errorf(fmt.Sprintf("该漏洞已经用于证明其他目标（goal %d），不能复用为另一个目标的证据；请产出新的漏洞条目", e.To)), nil
+						}
+					}
+				}
+			}
 			_ = t.ts.Link(ev, db.RelProves, goal)
 			_ = t.ts.SetNodeState(goal, "met")
 			// 每标记一个目标 met，就检查本任务是否【所有目标】都已 met；若是，自动判定
@@ -1296,7 +1313,13 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 }
 
 func (t *ToolSet) goalMet() actool.CoreTool {
-	return writeTool("goal_met", "【立即结束整个任务】——仅当你确认任务的【全部目标都已真正达成、整体收官】时才调（注意是任务【整体】完成；仅仅达成了其中某一个目标/某一个 flag/某一个漏洞【不算】——那种情况用 prove_goal 标记该目标即可）。⚠️它不是用来“结束本轮规划”的：本轮没有新意图要派、或在等 worker 产出，都【直接结束本轮即可，不要调本工具】（0 个意图是完全正常的）。正常判定优先用 prove_goal 逐个证明目标；goal_met 只是绕过逐个证明、直接从全局收官的手段。",
+	// 必须用 writeExpTool 而不是 writeTool：下面的硬门要读探索图（ListByKind），
+	// 而这个 ToolSet 在 server 层是带 nil 探索存储的，工具表又能把它绑给任何
+	// agent（auto/pentest/reporter/旁路提问）。裸 writeTool 会让 t.ts.ListByKind
+	// 直接 nil deref ——工具处理器跑在 harness 自己的 goroutine 上，这个 panic
+	// 逃过 server 里所有 recover()，会把整个进程带走（TestDomainToolsSurviveNilStores
+	// 就是照这个事故写的）。needExploration 把它降级成一次明确的工具错误。
+	return t.writeExpTool("goal_met", "【立即结束整个任务】——仅当你确认任务的【全部目标都已真正达成、整体收官】时才调（注意是任务【整体】完成；仅仅达成了其中某一个目标/某一个 flag/某一个漏洞【不算】——那种情况用 prove_goal 标记该目标即可）。⚠️它不是用来“结束本轮规划”的：本轮没有新意图要派、或在等 worker 产出，都【直接结束本轮即可，不要调本工具】（0 个意图是完全正常的）。正常判定优先用 prove_goal 逐个证明目标；goal_met 只是绕过逐个证明、直接从全局收官的手段。",
 		obj(map[string]any{"reason": str("达成理由（必须是目标真正达成的证据，不能是“本轮无新方向”这类结束本轮的理由）")}, "reason"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Reason string }
@@ -1316,6 +1339,40 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 
 // --- worker write tools ---
 
+// evidenceLooksHTTP 判断证据文本是否像"HTTP 请求/响应"类证据（用于要求绑定流量或说明无流量原因）。
+func evidenceLooksHTTP(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, m := range []string{"HTTP/1.", "HTTP/2", "curl ", "curl -", "原始请求", "原始响应", "请求：", "响应："} {
+		if strings.Contains(s, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// evidenceHTTPMarkers 返回命中的判定标记，仅用于诊断日志。
+//
+// evidenceLooksHTTP 只回答「是不是」，一线排查却需要知道「凭哪个字判的」——
+// 误判往往来自某个标记过宽（例如 "请求：" 会命中普通叙述）。这里不改判定，
+// 只把命中的标记列出来，便于事后核对拒绝理由是否成立。
+func evidenceHTTPMarkers(s string) string {
+	if s == "" {
+		return "无"
+	}
+	var hit []string
+	for _, m := range []string{"HTTP/1.", "HTTP/2", "curl ", "curl -", "原始请求", "原始响应", "请求：", "响应："} {
+		if strings.Contains(s, m) {
+			hit = append(hit, m)
+		}
+	}
+	if len(hit) == 0 {
+		return "无"
+	}
+	return strings.Join(hit, "/")
+}
+
 func (t *ToolSet) addFinding() actool.CoreTool {
 	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
@@ -1324,6 +1381,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
 		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
 			"items": obj(map[string]any{"traffic_id": str("traffic_search 返回的真实流量 ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("该流量如何支持漏洞结论")}, "traffic_id")},
+		"no_traffic_reason": str("可选：只有当这个漏洞确实没有任何可绑定的本地录制流量时才填，并说明是哪一类（仅带外 OOB 回连 / APK 等静态分析证据 / TCP 等非 HTTP 流量）。注意「走 VPS 出口」不是豁免理由：指定 host 经 VPS 出网时请求仍然经过录制代理、照常落库可绑定；只有把探测搬到别的主机执行（ssh 上跳板/VPS 跑脚本）才会丢流量，而那是应当避免的，不能拿来当理由。HTTP 类证据如果既没有 role=proof 的 traffic_refs 又没有本字段，会被拒绝上报。"),
 	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
@@ -1331,6 +1389,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
 			TrafficRefs                                  []db.TrafficRef   `json:"traffic_refs"`
 			EvidenceHintID                               json.RawMessage   `json:"evidence_hint_id"`
+			NoTrafficReason                              string            `json:"no_traffic_reason"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
@@ -1353,7 +1412,35 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
+
+		// 流量证据硬门：证据里出现 HTTP 请求/响应的，必须带 role=proof 的 traffic_refs，
+		// 或显式说明为什么没有本地录制流量（仅 OOB / 静态分析 / 非 HTTP）。注意「经 VPS
+		// 出口」不在此列——那条路径仍然经过录制代理并落库（见 server/manager.go）。三小时内
+		// 反复出现"漏洞没流量"的质量问题，这里是工具层的强制点（绑定功能关闭时跳过）。
+		if findingTrafficBindingEnabled() && strings.TrimSpace(a.NoTrafficReason) == "" {
+			hasProof := false
+			for _, r := range refs {
+				if r.Role == "proof" {
+					hasProof = true
+					break
+				}
+			}
+			if !hasProof && evidenceLooksHTTP(a.Evidence) {
+				log.Printf("[finding-gate] 拒绝上报 task=%d vulnclass=%q：证据含 HTTP 但无 proof 流量、也无 no_traffic_reason（命中标记 %s）",
+					t.taskID, a.VulnClass, evidenceHTTPMarkers(a.Evidence))
+				return actool.Errorf("证据里含 HTTP 请求/响应，但 traffic_refs 里没有 role=proof 的流量。请先用 traffic_search 找到真实请求/响应再绑定（bind_finding_traffic 或重新 report_finding 时带 traffic_refs，至少一条 role=proof）；确实没有本地录制流量（仅带外 OOB 回连 / APK 等静态分析 / TCP 等非 HTTP）时，请传 no_traffic_reason 说明原因后再报。「走 VPS 出口」不算：经 traffic_egress_vps_hosts 出网的请求仍会经过录制代理并落库，请改用录制代理重发一次再绑定。"), nil
+			}
+		}
+		evidence := a.Evidence
+		if reason := strings.TrimSpace(a.NoTrafficReason); reason != "" {
+			// 记录豁免：这是「有漏洞但没流量」唯一合理解释来源，必须可反查。
+			if evidenceLooksHTTP(a.Evidence) {
+				log.Printf("[finding-gate] 豁免 task=%d vulnclass=%q：证据含 HTTP 但带 no_traffic_reason（%d 字）",
+					t.taskID, a.VulnClass, len([]rune(reason)))
+			}
+			evidence = strings.TrimRight(evidence, "\n") + "\n\n【无本地流量证据说明】" + reason
+		}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)

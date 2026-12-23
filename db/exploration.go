@@ -348,6 +348,25 @@ WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
 	return n, nil
 }
 
+// BumpIntentResume 递增并返回该意图已被自动续跑的次数（存在 payload.resume_count）。
+//
+// 为什么需要计数：预算用尽的意图现在会退回 open 由 worker 从 transcript 断点续跑，
+// 而不是一个永远做不完的意图会无限续跑下去。计数给自动续跑设了硬上限，超过后
+// 落回 exhausted，保留「这个方向试过但没真正做完、该换角度」的信号给规划者。
+func (s *ExplorationStore) BumpIntentResume(id int64) (int, error) {
+	var n int
+	err := s.db.QueryRow(`UPDATE exploration_nodes
+SET payload = jsonb_set(coalesce(payload,'{}'::jsonb), '{resume_count}',
+      to_jsonb(coalesce((payload->>'resume_count')::int, 0) + 1), true),
+    updated_at = now()
+WHERE id=$1 AND exploration_id=$2 AND kind='intent'
+RETURNING (payload->>'resume_count')::int`, id, s.expID).Scan(&n)
+	if err == sql.ErrNoRows {
+		return 0, fmt.Errorf("意图 %d 不存在", id)
+	}
+	return n, err
+}
+
 func (s *ExplorationStore) SetIntentState(id int64, state string) error {
 	// terminal states stamp completed_at; reopening (back to open/running) clears it.
 	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
@@ -1341,9 +1360,7 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			-- 要 5 秒——页面轮询它，UI 就像卡死（磁盘读被打满、swap 跟着涨）。
 			SELECT EXTRACT(EPOCH FROM created_at)::bigint AS created_at
 			FROM activity
-			WHERE exploration_id=task.exploration_id
-			ORDER BY id DESC
-			LIMIT 1
+			WHERE id = (SELECT MAX(id) FROM activity a2 WHERE a2.exploration_id=task.exploration_id)
 		) latest_activity ON true
 		LEFT JOIN LATERAL (
 			SELECT COUNT(*) AS total,

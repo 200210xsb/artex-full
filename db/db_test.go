@@ -59,7 +59,7 @@ func TestApplySchemaRetriesOnlyDeadlocks(t *testing.T) {
 // must never point at a live database (see internal/testdb for why).
 func testDSN(t *testing.T) string {
 	t.Helper()
-	dsn, _, err := DSN()
+	dsn, _, err := TestDSN()
 	if err != nil {
 		t.Skipf("no database config (%v) — skipping", err)
 	}

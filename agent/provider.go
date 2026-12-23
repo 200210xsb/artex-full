@@ -108,6 +108,11 @@ const (
 	maxWindowK     = 1000 // cap at 1M tokens (user request)
 )
 
+// llmIdleConnsPerHost 是 LLM 网关的连接复用上限（每 host 空闲连接数）。
+// Go 默认 2：worker 池 / 并发对话 / 规划器同时打同一网关时会反复建连，
+// 生产实测 TIME_WAIT 峰值 767，而 ulimit -n 只有 1024。
+const llmIdleConnsPerHost = 16
+
 // CompactionWindow returns the model context window in TOKENS for compaction
 // thresholds, resolved from the user-configured size (ContextWindowK). 0/unset →
 // a 200K default; otherwise clamped to [32K, 1M] so compaction stays effective.
@@ -286,13 +291,15 @@ func (c Config) NewProvider() (llm.Provider, error) {
 // IsQuotaExhaustedMessage deliberately recognizes only explicit balance,
 // billing, credit, or quota-exhaustion signals. Generic 429/rate-limit text,
 // authentication failures, network errors, and server failures are excluded.
-var nonFailoverHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|403|5\d\d)\b`)
+var nonFailoverHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|5\d\d)\b`)
 var transientQuotaLimit = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second))`)
 
 func IsQuotaExhaustedMessage(message string) bool {
 	message = strings.ToLower(message)
-	// Authentication/authorization and provider-side 5xx failures never rotate,
-	// even when a gateway happens to echo a quota-looking phrase in the body.
+	// 401 and provider-side 5xx never rotate, even when the body mentions quota.
+	// 403 is overloaded: gateways often answer balance/billing exhaustion with 403
+	// (dshapi: {"type":"billing_error","message":"insufficient balance"}), so a 403
+	// still rotates when the body carries an explicit quota/balance marker below.
 	if nonFailoverHTTPStatus.MatchString(message) {
 		return false
 	}
@@ -306,7 +313,9 @@ func IsQuotaExhaustedMessage(message string) bool {
 		"insufficient_quota", "quota_exceeded", "quota exceeded", "quota exhausted",
 		"exceeded your current quota", "billing_hard_limit_reached",
 		"billing hard limit", "billing_not_active", "credit balance", "insufficient credit",
-		"insufficient balance", "balance is too low", "payment required", "status 402",
+		"insufficient balance", "insufficient_balance", "insufficient account balance",
+		"insufficient_account_balance", "insufficient funds", "balance is too low",
+		"payment required", "status 402",
 		"余额不足", "额度不足", "额度已用尽", "欠费",
 	}
 	for _, marker := range markers {
@@ -399,6 +408,16 @@ func requestBodySnapshot(req *http.Request) string {
 
 func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// 上游挂起保护：见 norma/llm/provider.go 的同名注释。等响应头超时只卡住
+	// 「连上但不出头」的情况，流式正文一旦开始就不再受它限制。
+	transport.ResponseHeaderTimeout = llmResponseHeaderTimeout
+	transport.TLSHandshakeTimeout = llmTLSHandshakeTimeout
+	transport.IdleConnTimeout = llmIdleConnTimeout
+	transport.MaxIdleConnsPerHost = llmIdleConnsPerHost
+	// 全量空闲上限也要抬：默认 100 在 16×N 个 host 时会提前触发淘汰。
+	if transport.MaxIdleConns < 256 {
+		transport.MaxIdleConns = 256
+	}
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
 		transport.Proxy = nil // 留空=直连,不回退 HTTP_PROXY/HTTPS_PROXY 环境变量

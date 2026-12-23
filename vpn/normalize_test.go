@@ -10,7 +10,7 @@ func TestNormalizeRewritesRemovedOptions(t *testing.T) {
 		"client",
 		"dev tun",
 		"proto udp",
-		"remote 106.75.32.220 1194",
+		"remote 203.0.113.17 1194",
 		"ns-cert-type server",
 		"comp-lzo",
 		"auth-user-pass",
@@ -33,7 +33,7 @@ func TestNormalizeRewritesRemovedOptions(t *testing.T) {
 	if !strings.Contains(out, "auth-user-pass /tmp/auth.txt") {
 		t.Errorf("账号文件未注入：\n%s", out)
 	}
-	if !strings.Contains(out, "remote 106.75.32.220 1194") {
+	if !strings.Contains(out, "remote 203.0.113.17 1194") {
 		t.Error("remote 行被破坏")
 	}
 	if len(notes) < 3 {
@@ -74,7 +74,7 @@ func TestNormalizeDoesNotInjectAuthForCertOnlyConfig(t *testing.T) {
 }
 
 func TestRemoteAddr(t *testing.T) {
-	if h, ok := RemoteAddr("# comment\nremote 106.75.32.220 1194\n"); !ok || h != "106.75.32.220" {
+	if h, ok := RemoteAddr("# comment\nremote 203.0.113.17 1194\n"); !ok || h != "203.0.113.17" {
 		t.Errorf("RemoteAddr() = %q,%v", h, ok)
 	}
 	if _, ok := RemoteAddr("client\ndev tun\n"); ok {

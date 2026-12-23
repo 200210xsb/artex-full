@@ -23,7 +23,6 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import {
   Popover,
   PopoverContent,
@@ -38,7 +37,6 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
-import { listTaskAgents, updateTaskAgentKey, type TaskAgent, type TaskWithAgent } from "@/lib/task-agent-api";
 import type { LLMProfile, Task } from "@/lib/types";
 
 import { AssetsTab } from "./_tabs/assets-tab";
@@ -204,56 +202,23 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
   );
 }
 
-// TaskAgentSelect 让用户随时改绑本任务的专项 Agent。
-// 改绑后下一次组系统提示词即生效(专项指引按任务当前的 agent_key 实时解析)。
-function TaskAgentSelect({
-  agents,
-  value,
-  onChanged,
-}: {
-  agents: TaskAgent[];
-  value: string;
-  onChanged: (key: string) => void;
-}) {
-  return (
-    <NativeSelect
-      className="h-7 max-w-56 text-xs"
-      value={value}
-      onChange={(event) => onChanged(event.target.value)}
-      title="本任务使用的专项 Agent（其当前提示词会作为专项指引注入本任务的系统提示词）"
-      aria-label="专项 Agent"
-    >
-      <NativeSelectOption value="">默认 Agent</NativeSelectOption>
-      {agents.map((agent) => (
-        <NativeSelectOption key={agent.key} value={agent.key}>
-          {agent.name || agent.key}
-        </NativeSelectOption>
-      ))}
-    </NativeSelect>
-  );
-}
-
 function TaskDetailInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const id = searchParams.get("id") ?? "";
-  const [task, setTask] = React.useState<TaskWithAgent | null>(null);
+  const [task, setTask] = React.useState<Task | null>(null);
   const [paused, setPaused] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
   const [tab, setTab] = React.useState("sessions");
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
-  const [taskAgents, setTaskAgents] = React.useState<TaskAgent[]>([]); // 可用的专项 agent 列表
 
   React.useEffect(() => {
     api
       .llmProfiles()
       .then(setProfiles)
       .catch(() => setProfiles([]));
-    listTaskAgents()
-      .then(setTaskAgents)
-      .catch(() => setTaskAgents([]));
   }, []);
 
   React.useEffect(() => {
@@ -319,18 +284,6 @@ function TaskDetailInner() {
       toast.success(next ? "已暂停探索" : "已恢复探索");
     } catch (e) {
       toast.error("操作失败：" + (e as Error).message);
-    }
-  }
-
-  // changeAgentKey 改绑/解绑本任务的专项 Agent。
-  // 空串=解绑(回到默认:继续用系统内置 agent 集,提示词逐字不变)。
-  async function changeAgentKey(next: string) {
-    try {
-      const updated = await updateTaskAgentKey(id, next || null);
-      setTask((prev) => (prev ? { ...prev, ...updated } : updated));
-      toast.success(next ? `已绑定专项 Agent：${next}` : "已取消专项 Agent，恢复默认行为");
-    } catch (e) {
-      toast.error("切换专项 Agent 失败：" + (e as Error).message);
     }
   }
 
@@ -412,11 +365,6 @@ function TaskDetailInner() {
             {task.id}
           </code>
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
-          <TaskAgentSelect
-            agents={taskAgents}
-            value={task.agent_key ?? ""}
-            onChanged={(key) => void changeAgentKey(key)}
-          />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
           {canArchive ? (

@@ -28,6 +28,15 @@ const (
 	// defaultLLMRecordMaxBodyKB 单条正文默认保留上限（KB）。
 	defaultLLMRecordMaxBodyKB = 16
 
+	// defaultServerLogsRetentionDays 后端日志默认保留天数。
+	//
+	// 比调用记录宽松得多（那项默认 3 天）：调用记录是「原始 prompt 原件」，
+	// 留着只占地方；日志是排障材料，出问题往回翻两周很常见。
+	defaultServerLogsRetentionDays = 14
+	// serverLogsPruneMaxBatches 一轮清理最多删几批（每批见 db.PruneServerLogs）。
+	// 有上限才不会让一次维护任务变成无界的删除循环，删不完下轮继续。
+	serverLogsPruneMaxBatches = 20
+
 	// llmRecordsVacuumThreshold 表体积超过这个值才值得 VACUUM 一次。
 	llmRecordsVacuumThreshold = 1 << 30
 	// llmRecordsVacuumMinFree VACUUM FULL 需要临时空间（大约是表的体积），
@@ -72,6 +81,31 @@ func (s *Server) startLLMRecordsMaintenance() {
 	}()
 }
 
+// sweepServerLogs 清理超过保留期的后端日志行。
+//
+// 与 llm_records 的差别在于「不值得保留原件」：/logs 页面本来就是看最近日志的
+// 实时流，几周前的 INFO 行既没人看，又会把表撑成下一个把盘写满的隐患。
+// 保留天数可配（settings.server_logs_retention_days），0 表示永久保留。
+func (s *Server) sweepServerLogs() {
+	pg := s.m.PG()
+	if pg == nil {
+		return
+	}
+	days := pg.GetInt(settingServerLogsRetention, defaultServerLogsRetentionDays)
+	if days <= 0 {
+		return
+	}
+	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
+	n, err := pg.PruneServerLogs(cutoff, serverLogsPruneMaxBatches)
+	if err != nil {
+		log.Printf("[server-logs] 清理超期日志失败: %v", err)
+		return
+	}
+	if n > 0 {
+		log.Printf("[server-logs] 已清理 %d 条超过 %d 天的日志", n, days)
+	}
+}
+
 // sweepLLMRecords 执行一次保留策略维护。
 func (s *Server) sweepLLMRecords() {
 	pg := s.m.PG()
@@ -101,6 +135,11 @@ func (s *Server) sweepLLMRecords() {
 			log.Printf("[llm-records] 已回收表空间（原 %s，可用 %s）", humanBytes(size), humanBytes(free))
 		}
 	}
+	// server_logs 只增不删：从部署起累积，最终和 llm_records 一样有把盘写满的
+	// 风险。与调用记录不同，它没有「保留原件」的价值——/logs 页只看最近日志，
+	// 历史排查靠的是当时的输出而不是几周前的 INFO 行。默认留 14 天。
+	s.sweepServerLogs()
+
 	// 流量录制没有天然上限：捕获开着时，代理过的每个响应都会进索引与 blob。
 	// 这一项是"磁盘被写满"最可能的来源，所以按体积或磁盘水位主动裁旧。
 	s.sweepTraffic(free, total)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -151,22 +152,41 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 			runErr = errors.Join(runErr, fileStage.rollback())
 		}
 	}()
-	streamPath := filepath.Join(fileStage.payload, filepath.FromSlash(pgdb.TaskArchiveLLMRecordsPath))
-	if err := os.MkdirAll(filepath.Dir(streamPath), archiveDirMode); err != nil {
-		return err
-	}
-	streamFile, err := os.OpenFile(streamPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, archiveFileMode)
-	if err != nil {
-		return err
+	// 每张流式表写一个 NDJSON 文件。activity 与 llm_records 都是易膨胀表，
+	// 整表 json.RawMessage 驻留内存会让压缩阶段直接 OOM。
+	streamNames := pgdb.TaskArchiveStreamTables()
+	streamWriters := make(map[string]io.Writer, len(streamNames))
+	streamFiles := make(map[string]*os.File, len(streamNames))
+	for _, name := range streamNames {
+		relative := pgdb.TaskArchiveStreamPath(name)
+		streamPath := filepath.Join(fileStage.payload, filepath.FromSlash(relative))
+		if err := os.MkdirAll(filepath.Dir(streamPath), archiveDirMode); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(streamPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, archiveFileMode)
+		if err != nil {
+			return err
+		}
+		streamFiles[name] = f
+		streamWriters[name] = f
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "snapshot_database", 20)
-	snapshot, snapshotErr := s.m.pg.SnapshotTaskArchiveWithLLMRecords(job.TaskID, streamFile)
-	var syncErr error
-	if snapshotErr == nil {
-		syncErr = streamFile.Sync()
+	snapshot, snapshotErr := s.m.pg.SnapshotTaskArchiveWithStreams(job.TaskID, streamWriters)
+	var streamErrs []error
+	if snapshotErr != nil {
+		streamErrs = append(streamErrs, snapshotErr)
 	}
-	closeErr := streamFile.Close()
-	if err := errors.Join(snapshotErr, syncErr, closeErr); err != nil {
+	for name, f := range streamFiles {
+		if snapshotErr == nil {
+			if err := f.Sync(); err != nil {
+				streamErrs = append(streamErrs, fmt.Errorf("sync streamed %s: %w", name, err))
+			}
+		}
+		if err := f.Close(); err != nil {
+			streamErrs = append(streamErrs, fmt.Errorf("close streamed %s: %w", name, err))
+		}
+	}
+	if err := errors.Join(streamErrs...); err != nil {
 		return err
 	}
 	if snapshot.ExplorationID != task.ExplorationID {
@@ -291,23 +311,25 @@ func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 
 func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb.TaskArchiveSnapshot, extracted string) (runErr error) {
 	var err error
-	var llmRecordsFile *os.File
-	relative, hasStreamedLLMRecords := snapshot.StreamedTables["llm_records"]
-	if len(snapshot.StreamedTables) > 0 &&
-		(snapshot.FormatVersion < 2 || !hasStreamedLLMRecords || len(snapshot.StreamedTables) != 1 ||
-			relative != pgdb.TaskArchiveLLMRecordsPath) {
-		return pgdb.ErrTaskArchiveFormatMismatch
-	}
-	if hasStreamedLLMRecords {
-		llmRecordsFile, err = os.Open(filepath.Join(extracted, filepath.FromSlash(relative)))
-		if err != nil {
-			return err
+	// 校验并打开每个流式表。路径必须是白名单规定的规范路径，
+	// 防止被篡改的归档包把读取重定向到解压目录里的其它文件。
+	streamReaders := make(map[string]io.Reader, len(snapshot.StreamedTables))
+	streamFiles := make(map[string]*os.File, len(snapshot.StreamedTables))
+	defer func() {
+		for _, f := range streamFiles {
+			_ = f.Close()
 		}
-		defer func() {
-			if llmRecordsFile != nil {
-				_ = llmRecordsFile.Close()
-			}
-		}()
+	}()
+	for table, relative := range snapshot.StreamedTables {
+		if !pgdb.TaskArchiveStreamPathAllowed(table, relative) {
+			return pgdb.ErrTaskArchiveFormatMismatch
+		}
+		f, openErr := os.Open(filepath.Join(extracted, filepath.FromSlash(relative)))
+		if openErr != nil {
+			return openErr
+		}
+		streamFiles[table] = f
+		streamReaders[table] = f
 	}
 	if s.m.traffic != nil {
 		_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "restore_traffic", 35)
@@ -328,13 +350,10 @@ func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb
 	}()
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "restore_database", 70)
 	var warnings []string
-	if llmRecordsFile != nil {
-		warnings, err = s.m.pg.RestoreTaskArchiveWithLLMRecords(
-			job.ID, snapshot, job.RemainingTimeoutSeconds, llmRecordsFile,
+	if len(streamReaders) > 0 {
+		warnings, err = s.m.pg.RestoreTaskArchiveWithStreams(
+			job.ID, snapshot, job.RemainingTimeoutSeconds, streamReaders,
 		)
-		closeErr := llmRecordsFile.Close()
-		llmRecordsFile = nil
-		err = errors.Join(err, closeErr)
 	} else {
 		warnings, err = s.m.pg.RestoreTaskArchive(job.ID, snapshot, job.RemainingTimeoutSeconds)
 	}

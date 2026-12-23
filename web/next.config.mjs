@@ -18,11 +18,6 @@ const nextConfig = {
   compiler: {
     removeConsole: process.env.NODE_ENV === "production",
   },
-  // TEMP(本地沙箱): next 内置的 TS 检查会 spawn 子进程，在当前沙箱里 EPERM。
-  // 类型检查改用 `npx tsc --noEmit` 单独跑，构建时跳过。
-  ...(process.env.NEXT_SKIP_TYPECHECK === "1"
-    ? { typescript: { ignoreBuildErrors: true }, eslint: { ignoreDuringBuilds: true } }
-    : {}),
   ...(isExport
     ? {
         // 纯静态导出：无 Node 运行时；图片不经优化；每个路由产出 <route>/index.html。

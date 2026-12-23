@@ -914,7 +914,7 @@ func (s *Server) nucleiRunStream(w http.ResponseWriter, r *http.Request, ctx con
 	close(done)
 
 	if runErr != nil {
-		send("error", map[string]any{"error": runErr.Error()})
+		send("error", map[string]any{"error": localizeErrMsg(runErr.Error())})
 		return
 	}
 	send("summary", map[string]any{
@@ -1524,7 +1524,7 @@ func (s *Server) nucleiFingerprint(w http.ResponseWriter, r *http.Request) {
 			"requests":     requests,
 			"elapsed_ms":   elapsed,
 			"note":         note,
-			"error":        probeErr.Error(),
+			"error":        localizeErrMsg(probeErr.Error()),
 		})
 		return
 	}
@@ -1859,7 +1859,7 @@ func (s *Server) nucleiAutorunStream(w http.ResponseWriter, r *http.Request, ctx
 	close(done)
 
 	if runErr != nil {
-		send("error", map[string]any{"error": runErr.Error()})
+		send("error", map[string]any{"error": localizeErrMsg(runErr.Error())})
 		return
 	}
 	send("summary", map[string]any{

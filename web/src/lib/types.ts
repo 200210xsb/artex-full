@@ -981,6 +981,10 @@ export interface Settings {
   notify_enabled?: boolean; // 推送总开关，默认开；用于维护期一键止血
   notify_public_base_url?: string; // 漏洞详情回链的外部访问地址；空=消息不带回链
   notify_digest_interval_min?: number; // 汇总模式周期（分钟），默认 30
+
+  // 全局出口代理的运行时自检结果（后端保存时同步拨号探测一次）。界面只看 global_proxy
+  // 字段看不出「配了个没人监听的端口」这种事，必须靠这个结果判断代理是否真的可用。
+  egress_status?: EgressStatus;
 }
 
 // ---- 漏洞 IM 推送 ----
@@ -2125,6 +2129,30 @@ export interface OOBSession {
   hosts: string[];
 }
 
+/**
+ * 一次回连里「带回来的数据」。
+ *
+ * 盲 XXE / 盲 SSRF 的回连只证明目标能出网，真正有用的是外带内容本身：
+ * XXE 托管 DTD 会把文件内容塞进 /exfil?d=...，SSRF 会把内网响应回带。
+ * 后端从 path/query/body 现场推导，识别不出数据时 present=false。
+ */
+export interface OOBExfil {
+  /** 是否真的识别出外带数据（false 时其余字段无意义） */
+  present: boolean;
+  /** 原始形态（可能是 URL 编码/B64 的原文） */
+  raw?: string;
+  /** 已尽量还原的可读内容 */
+  decoded?: string;
+  /** 做过哪些还原：url / base64 / url+base64 / 空=未编码 */
+  encoding?: string;
+  /** 数据来自哪里：query / body / path / exfil */
+  source?: string;
+  /** 形态猜测：file / json / text / token */
+  kind?: string;
+  /** 强烈像文件内容（如 /etc/passwd 的 root:x:0:0） */
+  looks_like_file?: boolean;
+}
+
 export interface OOBHit {
   id: number;
   session_id: string;
@@ -2142,12 +2170,28 @@ export interface OOBHit {
   truncated: boolean;
   /** payload = 我们自己投的载荷回连；external = 外部未知来访 */
   origin: string;
+  /** 从这次回连里识别出的外带数据 */
+  exfil?: OOBExfil;
+  // ── 第 17 批：原始流量与协议识别 ──
+  /** 原始报文字节数（截断前的真实长度）；老数据为 0 */
+  raw_len?: number;
+  /** 监听器现场判定的协议：http / tls / ldap / redis / smtp / mysql / tcp；老数据为空 */
+  proto?: string;
+  /** 协议判定的补充依据，如 nonstandard-method、tcp-listen:18893 */
+  proto_detail?: string;
+  /**
+   * 完整原始报文。只在详情接口下发，列表接口不带（16KB × 100 条会把首屏拖垮）。
+   * HTTP 是「请求行 + 头 + 体」的原文；TCP 类通道是十六进制转储。
+   */
+  raw?: string;
 }
 
 export interface OOBHitDetail {
   hit: OOBHit;
   headers: Record<string, unknown>;
   body: string;
+  /** 完整原始报文，与 hit.raw 同值（后端两份都给，方便直接取用） */
+  raw?: string;
 }
 
 export interface OOBCapability {
@@ -2207,4 +2251,15 @@ export interface VPNListResponse {
   profiles: VPNProfile[];
   tunnels: VPNTunnelStatus[];
   supported: boolean;
+}
+
+// EgressStatus 是全局出口代理的一次自检快照。
+export interface EgressStatus {
+  configured: string; // 当前配置的代理地址（空=直连）
+  reachable: boolean; // 自检是否真的连通
+  degraded: boolean; // 是否已降级直连（配了但连不上）
+  error?: string; // 连不上时的错误原因
+  checked_at?: string; // 自检时间
+  capture_on?: boolean; // 当时流量捕获是否开启
+  in_use?: string; // 记录代理实际使用的上游
 }

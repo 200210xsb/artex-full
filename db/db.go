@@ -8,8 +8,11 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"github.com/Autumn-27/artex/internal/testdb"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -100,6 +103,26 @@ func DSN() (dsn, source string, err error) {
 	return config.PostgresDSN()
 }
 
+// TestDSN returns the configured DSN only when it points at a database that is
+// safe for the test suites to write to and delete from (see internal/testdb).
+//
+// DSN() itself stays unguarded because the server and the CLI need the real
+// one. Tests must call THIS instead: the suites create fixtures and clean up by
+// deleting rows, including "delete every LLM profile" fixtures, so handing them
+// a live DSN corrupts real state. Every DB-backed test funnels its skip
+// decision through the error returned here.
+func TestDSN() (dsn, source string, err error) {
+	dsn, source, err = config.PostgresDSN()
+	if err != nil {
+		return "", source, err
+	}
+	guarded, gerr := testdb.Guard(dsn)
+	if gerr != nil {
+		return "", source, gerr
+	}
+	return guarded, source, nil
+}
+
 // DB wraps the shared *sql.DB. PG handles its own connection pool + concurrency
 // (MVCC), so unlike the old SQLite store there is no process-wide write mutex.
 type DB struct{ *sql.DB }
@@ -137,7 +160,31 @@ func ensureDatabase(dsn string) error {
 }
 
 // Open connects, applies the schema (idempotent), and seeds builtin rows.
+// underTestBinary 报告当前进程是不是 go test 生成的测试二进制。
+//
+// 为什么需要它：测试会经 NewManager 直接打开数据库（不经 TestMain 的 TestDSN），
+// 于是把 ARTEX_PG_DSN 指向生产库时，测试照样能连上去建 fixture、按 id 删数据。
+// 真实事故就是这么发生的：两次 `go test ./server` 连生产库，第一次删光了 LLM
+// 配置，第二次在库里留下几十个测试任务。TestMain 只能拦住走 TestDSN 的路径，
+// 拦不住 NewManager。所以把判定移到 Open 这一层——所有连接都从这里过。
+//
+// testing 包会注册 "test.v" 这个 flag，普通可执行文件不会；os.Args[0] 以 .test
+// 结尾是同一件事的另一种表现（go test 直接运行 pkg.test）。
+func underTestBinary() bool {
+	if flag.Lookup("test.v") != nil {
+		return true
+	}
+	return strings.HasSuffix(os.Args[0], ".test")
+}
+
 func Open(dsn string) (*DB, error) {
+	// 测试进程只能连测试库。放在 ensureDatabase 之前：连"确认库存在"这一步都
+	// 不该把生产库当目标。
+	if underTestBinary() {
+		if _, err := testdb.Guard(dsn); err != nil {
+			return nil, fmt.Errorf("测试进程拒绝连接该数据库：%w", err)
+		}
+	}
 	if err := ensureDatabase(dsn); err != nil {
 		return nil, err
 	}

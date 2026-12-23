@@ -5,6 +5,7 @@
 package traffic
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -176,12 +177,18 @@ type Traffic struct {
 	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
 	// reason; connections to them are tunneled transparently (fail-open) so the
 	// request still reaches the target — unrecorded — instead of being killed.
-	pass sync.Map // hostname(string) -> struct{}
+	pass sync.Map // hostname(string) -> time.Time（标记时刻，用于 TTL 自愈）
 	// upstream is the global egress proxy captured requests are forwarded through
 	// (nil = dial targets directly). Hot-swappable at runtime via SetUpstreamProxy.
 	// It is NOT unconditional: egress rules and a direct-dial probe decide per
 	// request whether the upstream applies at all — see egress.go for why.
 	upstream atomic.Pointer[url.URL]
+	// health 是最近一次出口自检的结果，供状态接口回显。
+	health atomic.Pointer[UpstreamHealth]
+	// vpsUpstream / vpsHosts：显式走 VPS 远程出口的 host 名单与代理 URL。列出的 host
+	// 不做直连探测、一律经 vpsUpstream 出网；请求仍经过本机录制代理 → 照常落库可绑定。
+	vpsUpstream atomic.Pointer[url.URL]
+	vpsHosts    atomic.Pointer[[]string]
 	// egress holds the operator's explicit split ("always direct" / "always via
 	// upstream"). Nil means "no overrides": decide by probe.
 	egress atomic.Pointer[egressRules]
@@ -263,6 +270,13 @@ func Open(dir, addr string) (*Traffic, error) {
 	// preferDirect decides per request (operator overrides, private addresses,
 	// then a cached direct-dial probe) — see egress.go.
 	p.SetUpstreamProxy(func(req *http.Request) (*url.URL, error) {
+		// VPS 远程出口优先：显式列出的 host 一律经 VPS 出网（不做直连探测——
+		// 本机可能 TCP 通、TLS 被切），但仍经过本机录制代理，照常落库。
+		if vps := t.vpsUpstream.Load(); vps != nil {
+			if hs := t.vpsHosts.Load(); hs != nil && matchHostSuffix(hostOnly(egressAddr(req)), *hs) {
+				return vps, nil
+			}
+		}
 		up := t.upstream.Load()
 		if up == nil {
 			return nil, nil
@@ -283,10 +297,12 @@ func Open(dir, addr string) (*Traffic, error) {
 	// Deciding here is what keeps a burst of concurrent requests from pushing
 	// the process past its cgroup ceiling (and, with it, the whole host).
 	p.SetShouldInterceptRule(func(req *http.Request) bool {
-		if _, tunnel := t.pass.Load(hostOnly(req.Host)); tunnel {
+		if t.tunneled(hostOnly(req.Host)) {
 			return false
 		}
 		if t.memPressure() {
+			// 内存压力下不拦截（请求透明放行、不落库）；计数以便"为什么没流量"可解释
+			t.dropRecord()
 			return false
 		}
 		if t.inflight.Add(1) > maxInflight {
@@ -331,7 +347,16 @@ func (t *Traffic) initIndex() error {
 	// Re-applied rather than left to the DSN so the bare-DSN fallback in Open is
 	// still correct: journal_mode persists in the file header, which is what every
 	// later connection reads.
-	for _, p := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`} {
+	// journal_size_limit 必须显式设置。WAL 的帧被 checkpoint 回收后，SQLite
+	// 默认（-1）只把帧标为可复用、**不截断文件**，于是 -wal 文件会单调长到历史
+	// 峰值：本机曾出现 index.sqlite 4.99 GB 配 3.92 GB 的 -wal，而两者都远超
+	// 真实数据（162 MB）。磁盘被这两块虚胖占满了 8 GB。设成 256 MB 之后，一次
+	// checkpoint 就能把文件收回去，同时仍留足并发写入的余量。
+	for _, p := range []string{
+		`PRAGMA journal_mode=WAL`,
+		`PRAGMA busy_timeout=5000`,
+		`PRAGMA journal_size_limit=268435456`, // 256 MB
+	} {
 		if _, err := conn.ExecContext(ctx, p); err != nil {
 			return err
 		}
@@ -399,6 +424,138 @@ func (t *Traffic) SetUpstreamProxy(raw string) error {
 		return err
 	}
 	t.upstream.Store(u)
+	return nil
+}
+
+// UpstreamHealth 描述全局出口的可达性。代理地址语法正确并不代表它在监听：
+// 本项目曾长期把 global_proxy 配成 socks5://127.0.0.1:7890，而那个端口根本
+// 没有进程，结果是每条需要走出口的请求都失败，agent 只好绕开录制代理直发，
+// 流量因此不入库、漏洞页面显示「流量证据 0 条」。所以出口必须能被自检。
+type UpstreamHealth struct {
+	// Configured 是当前配置的出口地址（空 = 直连）。
+	Configured string
+	// Reachable 表示最近一次探测能否连上代理端口。
+	Reachable bool
+	// CheckedAt 是最近一次探测时间（零值 = 尚未探测）。
+	CheckedAt time.Time
+	// Err 是探测失败的原因（Reachable 为 false 时非空）。
+	Err string
+	// Degraded 表示「配置了出口但已降级为直连」。Configured 保留原配置值，
+	// 便于运维看出是哪个出口坏了，而不是只看到一片「直连」。
+	Degraded bool
+}
+
+// storeHealth 合并写入自检状态。
+//
+// 为什么不能直接 t.health.Store(&h)：ProbeUpstream 记录「端口通不通」，
+// MarkUpstreamDegraded 记录「实际有没有用它」，两次写入若整体覆盖，后写的
+// 会把前一次的信息抹掉——状态接口就只剩一半事实（看到「已降级」却看不到
+// 探测错误，或看到「探测失败」却不知道已降级直连）。这里按字段合并：
+// 非零值覆盖，零值保留原值。
+func (t *Traffic) storeHealth(h UpstreamHealth) {
+	prev := t.health.Load()
+	merged := UpstreamHealth{}
+	if prev != nil {
+		merged = *prev
+	}
+	if h.Configured != "" {
+		merged.Configured = h.Configured
+	}
+	if !h.CheckedAt.IsZero() {
+		merged.CheckedAt = h.CheckedAt
+	}
+	if h.Err != "" {
+		merged.Err = h.Err
+	}
+	// Reachable 与 Degraded 是事实位：只有显式传入 true 才置位，
+	// 由清空配置的调用方负责重置（见 ResetUpstreamHealth）。
+	if h.Reachable {
+		merged.Reachable = true
+	}
+	if h.Degraded {
+		merged.Degraded = true
+	}
+	t.health.Store(&merged)
+}
+
+// ResetUpstreamHealth 在出口被清空/改配时重置状态，避免上一轮的
+// Degraded/Err 残留给下一次判断。
+func (t *Traffic) ResetUpstreamHealth() {
+	empty := UpstreamHealth{}
+	t.health.Store(&empty)
+}
+
+// upstreamProbeTimeout 是探测出口端口的上限。出口通常在本机或同机房，
+// 连不上就是连不上，不值得等太久——探测本身会占住调用方的 goroutine。
+const upstreamProbeTimeout = 3 * time.Second
+
+// ProbeUpstream 用一次 TCP 连接验证全局出口是否存活，并把结果记入
+// upstreamHealth。空配置视为「直连」，永远健康。结果立即生效于状态接口，
+// 但不改变 upstream 本身——是否降级由调用方决定。
+func (t *Traffic) ProbeUpstream(ctx context.Context) UpstreamHealth {
+	u := t.upstream.Load()
+	h := UpstreamHealth{CheckedAt: time.Now()}
+	if u == nil {
+		h.Reachable = true
+		t.storeHealth(h)
+		return h
+	}
+	h.Configured = u.String()
+
+	dialer := &net.Dialer{Timeout: upstreamProbeTimeout}
+	ctx, cancel := context.WithTimeout(ctx, upstreamProbeTimeout)
+	defer cancel()
+	conn, err := dialer.DialContext(ctx, "tcp", u.Host)
+	if err != nil {
+		h.Err = err.Error()
+		t.storeHealth(h)
+		return h
+	}
+	_ = conn.Close()
+	h.Reachable = true
+	t.storeHealth(h)
+	return h
+}
+
+// MarkUpstreamDegraded 记录「配置的出口连不上、当前已降级为直连」这一事实。
+// 与 ProbeUpstream 分开：探测回答「端口通不通」，降级回答「实际用没用它」。
+func (t *Traffic) MarkUpstreamDegraded(configured, reason string) {
+	h := UpstreamHealth{
+		Configured: configured,
+		Reachable:  false,
+		CheckedAt:  time.Now(),
+		Err:        reason,
+		Degraded:   true,
+	}
+	t.storeHealth(h)
+}
+
+// UpstreamHealth 返回最近一次自检的结果（未探测过则 CheckedAt 为零值）。
+func (t *Traffic) UpstreamStatus() UpstreamHealth {
+	if h := t.health.Load(); h != nil {
+		return *h
+	}
+	return UpstreamHealth{}
+}
+
+// SetVPSUpstream 配置“指定 host 走 VPS 远程出口”的录制分流：hosts 为逗号/空白
+// 分隔的域名后缀（如 “kuaiyun.net.cn,boxapi.zt-express.com”）。这些 host 的请求
+// 不做直连探测、一律经 raw（通常 socks5://127.0.0.1:1095 = ssh -D 到 VPS）出网，
+// 但仍经过本机录制代理，所以会被落库、可绑到 finding。raw 或 hosts 为空即关闭。
+func (t *Traffic) SetVPSUpstream(raw, hosts string) error {
+	raw = strings.TrimSpace(raw)
+	hs := splitEgressList(hosts)
+	if raw == "" || len(hs) == 0 {
+		t.vpsUpstream.Store(nil)
+		t.vpsHosts.Store(nil)
+		return nil
+	}
+	u, err := ValidateProxyURL(raw)
+	if err != nil {
+		return err
+	}
+	t.vpsUpstream.Store(u)
+	t.vpsHosts.Store(&hs)
 	return nil
 }
 
@@ -492,6 +649,76 @@ func (t *Traffic) doneInflight() {
 	}
 }
 
+// passthroughTTL 是"该 host 放弃 MITM"标记的有效期。
+//
+// 为什么需要过期：这个标记一旦写下，该 host 的请求就透明透传——请求照常通，
+// 但**不落库**。没有过期机制时它是永久的，只能靠重启进程解除，于是「昨天某个
+// 主机 TLS 抽风一次」会变成「今天所有发往该主机的请求都静默没有流量」，而这
+// 正是漏洞报告只带 PoC、绑不上任何流量证据的成因之一（实测 #920/#923）。
+//
+// 10 分钟后重试 MITM：多数偶发失败（对方临时 RST、h2 协商抽风）到那时已恢复，
+// 流量重新落库；若仍然失败，maybePassthrough 会再次标记，代价只是一次失败请求。
+const passthroughTTL = 10 * time.Minute
+
+// tunneled 报告该 host 当前是否处于"透传、不记录"状态。超过 TTL 即视为恢复，
+// 顺手清掉标记并把该 host 重新纳入 MITM+录制。
+func (t *Traffic) tunneled(host string) bool {
+	if host == "" {
+		return false
+	}
+	v, ok := t.pass.Load(host)
+	if !ok {
+		return false
+	}
+	if marked, _ := v.(time.Time); !marked.IsZero() && time.Since(marked) < passthroughTTL {
+		return true
+	}
+	// 过期：解除透传，让下一条请求重新走 MITM。删除是幂等的，并发下重复删除无妨。
+	t.pass.Delete(host)
+	log.Printf("[traffic] %s 的透传标记已过期（%s），重新尝试 MITM 并记录", host, passthroughTTL)
+	return false
+}
+
+// PassthroughHosts 返回当前仍在透传（即"请求照常但不记录"）的主机列表，按剩余
+// 有效期从长到短排序。暴露给状态接口，"为什么这个主机没有流量"才可解释、可核对。
+func (t *Traffic) PassthroughHosts() []PassthroughHost {
+	out := []PassthroughHost{}
+	now := time.Now()
+	t.pass.Range(func(k, v any) bool {
+		host, _ := k.(string)
+		marked, _ := v.(time.Time)
+		left := passthroughTTL - now.Sub(marked)
+		if left <= 0 {
+			return true
+		}
+		out = append(out, PassthroughHost{Host: host, Since: marked, ExpiresInSec: int64(left.Seconds())})
+		return true
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].ExpiresInSec > out[j].ExpiresInSec })
+	return out
+}
+
+// ClearPassthrough 立刻清空所有透传标记，让每个 host 重新走 MITM+录制。
+// 供"录不到流量"时人工一键重试，不必重启进程。
+func (t *Traffic) ClearPassthrough() int {
+	n := 0
+	t.pass.Range(func(k, _ any) bool {
+		if _, ok := k.(string); ok {
+			t.pass.Delete(k)
+			n++
+		}
+		return true
+	})
+	return n
+}
+
+// PassthroughHost 是一条透传标记的状态快照。
+type PassthroughHost struct {
+	Host         string    `json:"host"`
+	Since        time.Time `json:"since"`
+	ExpiresInSec int64     `json:"expires_in_sec"`
+}
+
 // maybePassthrough marks a host to be tunneled transparently on the next
 // connection, but only for errors the proxy itself caused — a target that is
 // simply down/filtered would fail without us too, and must stay MITM'd+recorded.
@@ -503,7 +730,7 @@ func (t *Traffic) maybePassthrough(f *mproxy.Flow, err error) {
 	if host == "" {
 		return
 	}
-	if _, loaded := t.pass.LoadOrStore(host, struct{}{}); !loaded {
+	if _, loaded := t.pass.LoadOrStore(host, time.Now()); !loaded {
 		log.Printf("[traffic] 与 %s 的 MITM 出错，改为透传（该 host 后续直连目标、不再记录，但请求照常）：%v", host, err)
 	}
 }
@@ -1413,6 +1640,17 @@ type hostDeleteStageJournal struct {
 	TaskID    int64                 `json:"task_id,omitempty"`
 	Hosts     []string              `json:"hosts,omitempty"`
 	Moves     []hostDeleteStageMove `json:"moves"`
+	// Rows 是本次删除将移除的索引行导出文件名（相对 stageDir）。
+	//
+	// 为什么必须落盘而不是依赖 SQLite 事务回滚：归档流程把「删除索引行」放进
+	// 一个事务里，等 PostgreSQL 提交后才 Commit。进程如果在两者之间被杀掉，
+	// 理论上 WAL 会在重启时回滚这个事务。但 627 的实测结果是行没有回来：
+	// 那次崩溃前 WAL 已涨到 3.92 GB（journal_size_limit 为 -1，从不截断），
+	// 未提交事务的帧被后来的写入覆盖，回滚无从谈起，198,053 行永久丢失。
+	//
+	// 所以删除前先把要删的行原样导出。恢复时若归档未提交，把这份 ndjson
+	// 回灌即可确定性地重建索引行——不再依赖 WAL 是否还留着那些帧。
+	Rows string `json:"rows,omitempty"`
 }
 
 type hostDeleteStageMove struct {
@@ -1480,6 +1718,53 @@ func (t *Traffic) stageTreesForArchive(dirs, hosts []string, archiveID, taskID i
 		moves = append(moves, stagedTrafficPath{source: source, staged: staged})
 	}
 	return stageDir, moves, nil
+}
+
+// stageTreesInto 在**已存在**的 stageDir 里搬移历史目录，并写出 journal。
+// 与 stageTreesForArchive 的区别只在于目录已由调用方建好：归档路径需要先
+// 在同一事务里导出索引行，那时 stageDir 必须已经存在。
+func (t *Traffic) stageTreesInto(stageDir string, dirs, hosts []string, archiveID, taskID int64, rowsName string) ([]stagedTrafficPath, error) {
+	seen := make(map[string]struct{}, len(dirs))
+	planned := make([]stagedTrafficPath, 0, len(dirs))
+	for _, source := range dirs {
+		if _, dup := seen[source]; dup {
+			continue
+		}
+		seen[source] = struct{}{}
+		if _, err := os.Lstat(source); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, fmt.Errorf("检查历史流量目录 %s: %w", source, err)
+		}
+		planned = append(planned, stagedTrafficPath{source: source})
+	}
+	journalPath := filepath.Join(stageDir, hostDeleteStageJournalName)
+	// rowsName 由调用方传入而不是从磁盘读：导出发生在本次调用之前，journal
+	// 那时还没写；先读后写会读到空值，把恢复离不开的 Rows 丢掉。
+	journal := hostDeleteStageJournal{
+		Version:   1,
+		ArchiveID: archiveID,
+		TaskID:    taskID,
+		Hosts:     uniqueArchiveHosts(hosts),
+		Rows:      rowsName,
+	}
+	for i := range planned {
+		planned[i].staged = filepath.Join(stageDir, fmt.Sprintf("%d-%s", i, filepath.Base(planned[i].source)))
+		journal.Moves = append(journal.Moves, hostDeleteStageMove{Source: planned[i].source, Staged: planned[i].staged})
+	}
+	if err := writeHostDeleteStageJournal(journalPath, journal); err != nil {
+		return nil, err
+	}
+	var moves []stagedTrafficPath
+	for _, move := range planned {
+		source, staged := move.source, move.staged
+		if err := os.Rename(source, staged); err != nil {
+			return moves, fmt.Errorf("移出历史流量目录 %s: %w", source, err)
+		}
+		moves = append(moves, stagedTrafficPath{source: source, staged: staged})
+	}
+	return moves, nil
 }
 
 func writeHostDeleteStageJournal(path string, journal hostDeleteStageJournal) error {
@@ -1572,6 +1857,8 @@ type HostDeleteStage struct {
 	tx       *sql.Tx
 	stageDir string
 	moves    []stagedTrafficPath
+	// rowsPath 是删除前导出的索引行 ndjson（在 stageDir 内）。空表示没有行被删。
+	rowsPath string
 	deleted  int64
 	done     bool
 }
@@ -1638,6 +1925,29 @@ func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64)
 		return abort(err)
 	}
 	stage.tx = tx
+
+	// 先建暂存目录，再导出索引行，最后才删。顺序不能反：导出必须在同一个
+	// 事务里完成才能保证「导出的就是将要删的」，而 stageDir 要在导出之前存在。
+	//
+	// 即使一个历史目录都没有也要建 stageDir——行级导出才是恢复的主要依据，
+	// 目录只是 legacy 形态的附带物。
+	parent := filepath.Join(t.dir, "_delete_staging")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return fail(fmt.Errorf("创建流量暂存目录: %w", err))
+	}
+	stageDir, err := os.MkdirTemp(parent, "hosts-")
+	if err != nil {
+		return fail(fmt.Errorf("创建流量暂存目录: %w", err))
+	}
+	stage.stageDir = stageDir
+
+	// 导出将被删除的索引行（与随后的 DELETE 同一事务快照）。
+	if rowsPath, _, err := t.exportHostRowsForHosts(tx, unique, filepath.Join(stageDir, hostDeleteStageRowsName)); err != nil {
+		return fail(err)
+	} else if rowsPath != "" {
+		stage.rowsPath = rowsPath
+	}
+
 	for _, h := range unique {
 		n, err := t.deleteWhere(tx, `host=?`, h)
 		if err != nil {
@@ -1646,11 +1956,178 @@ func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64)
 		stage.deleted += n
 	}
 
-	stage.stageDir, stage.moves, err = t.stageTreesForArchive(legacy, unique, archiveID, taskID)
+	rowsName := ""
+	if stage.rowsPath != "" {
+		rowsName = filepath.Base(stage.rowsPath)
+	}
+	moves, err := t.stageTreesInto(stageDir, legacy, unique, archiveID, taskID, rowsName)
 	if err != nil {
 		return fail(err)
 	}
+	stage.moves = moves
 	return stage, nil
+}
+
+// exportHostRowsForHosts 把 hosts 命中的索引行导出到 path，返回路径与行数。
+// 没有命中的行时不留下空文件（返回空路径），保持「没有导出=没有要恢复的行」。
+func (t *Traffic) exportHostRowsForHosts(tx *sql.Tx, hosts []string, path string) (string, int64, error) {
+	if len(hosts) == 0 {
+		return "", 0, nil
+	}
+	// 构造 host IN (?,?,...) —— 参数个数由 hosts 决定，不能拼接字符串值。
+	ph := make([]string, len(hosts))
+	args := make([]any, len(hosts))
+	for i, h := range hosts {
+		ph[i] = "?"
+		args[i] = h
+	}
+	where := "host IN (" + strings.Join(ph, ",") + ")"
+	return t.exportHostRows(tx, where, args, path)
+}
+
+// hostDeleteStageRowsName 是暂存目录里索引行导出的固定文件名。
+const hostDeleteStageRowsName = "rows.ndjson"
+
+// exportHostRows 把将被删除的索引行导出成 ndjson，返回导出路径与行数。
+//
+// 导出走 SQLite 自己的 json_object，不在 Go 侧逐行解码再编码：这张表可能有
+// 几十万行，任何「先全部读进切片再写」的写法都会在归档时把内存顶上去——
+// 627 就是这么被 OOM 杀掉的（峰值 8.5 GB）。这里用 rows.Next() 流式取文本，
+// 内存只跟单行大小有关。
+//
+// 调用方必须已经开启事务并把句柄交进来，这样导出的内容与随后删除的是同一
+// 快照；否则并发录制会让「导出的」和「删掉的」不是同一批行。
+func (t *Traffic) exportHostRows(tx *sql.Tx, where string, args []any, path string) (string, int64, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", 0, fmt.Errorf("创建索引行导出版本: %w", err)
+	}
+	w := bufio.NewWriterSize(f, 1<<20)
+	rows, err := tx.Query(
+		`SELECT json_object(
+			'id',id,'ts',ts,'host',host,'method',method,
+			'url_template',url_template,'url',url,'status',status,
+			'content_type',content_type,'req_len',req_len,
+			'resp_len',resp_len,'path',path) FROM exchanges WHERE `+where, args...)
+	if err != nil {
+		f.Close()
+		os.Remove(path)
+		return "", 0, fmt.Errorf("查询待删除索引行: %w", err)
+	}
+	defer rows.Close()
+	var n int64
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			f.Close()
+			os.Remove(path)
+			return "", 0, fmt.Errorf("读取待删除索引行: %w", err)
+		}
+		if _, err := w.WriteString(line); err != nil {
+			f.Close()
+			os.Remove(path)
+			return "", 0, fmt.Errorf("写入索引行导出: %w", err)
+		}
+		if err := w.WriteByte('\n'); err != nil {
+			f.Close()
+			os.Remove(path)
+			return "", 0, fmt.Errorf("写入索引行导出: %w", err)
+		}
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		f.Close()
+		os.Remove(path)
+		return "", 0, fmt.Errorf("遍历待删除索引行: %w", err)
+	}
+	if err := w.Flush(); err != nil {
+		f.Close()
+		os.Remove(path)
+		return "", 0, fmt.Errorf("刷写索引行导出: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(path)
+		return "", 0, fmt.Errorf("同步索引行导出: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return "", 0, fmt.Errorf("关闭索引行导出: %w", err)
+	}
+	if n == 0 {
+		os.Remove(path)
+		return "", 0, nil
+	}
+	return path, n, nil
+}
+
+// reimportHostRows 把导出的索引行回灌进索引。用 INSERT OR IGNORE：崩溃恢复
+// 时行可能已经部分存在（事务其实提交了、或用户手工补过），重复插入不应报错，
+// 也不该覆盖现有行——现有行的 bodys/blob 引用可能已经更新过。
+func (t *Traffic) reimportHostRows(path string) (int64, error) {
+	if path == "" {
+		return 0, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 8<<20) // 单行可能是很长的 URL/头
+	tx, err := t.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO exchanges
+		(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+	var n int64
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var row struct {
+			ID          string `json:"id"`
+			Ts          int64  `json:"ts"`
+			Host        string `json:"host"`
+			Method      string `json:"method"`
+			URLTemplate string `json:"url_template"`
+			URL         string `json:"url"`
+			Status      int64  `json:"status"`
+			ContentType string `json:"content_type"`
+			ReqLen      int64  `json:"req_len"`
+			RespLen     int64  `json:"resp_len"`
+			Path        string `json:"path"`
+		}
+		if err := json.Unmarshal(line, &row); err != nil {
+			return n, fmt.Errorf("解析索引行导出: %w", err)
+		}
+		if row.ID == "" {
+			continue
+		}
+		if _, err := stmt.Exec(row.ID, row.Ts, row.Host, row.Method, row.URLTemplate,
+			row.URL, row.Status, row.ContentType, row.ReqLen, row.RespLen, row.Path); err != nil {
+			return n, fmt.Errorf("回灌索引行 %s: %w", row.ID, err)
+		}
+		n++
+	}
+	if err := sc.Err(); err != nil {
+		return n, err
+	}
+	if err := tx.Commit(); err != nil {
+		return n, err
+	}
+	return n, nil
 }
 
 // RecoverHostDeleteStages resolves filesystem moves left by a process exit.
@@ -1733,6 +2210,27 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 			}
 		}
 		if !committed {
+			// 归档没有提交：把这一轮删掉的东西全部放回去。
+			//
+			// 先回灌索引行再恢复目录，两者不可互相替代：行是查询与绑定的依据，
+			// 目录只是 legacy 形态的原始文件。627 的教训是只有目录恢复、行却
+			// 永久没了——因为当时依赖 WAL 回滚，而那次 WAL 已经涨到 3.92 GB，
+			// 未提交事务的帧早被覆盖，回滚根本无从发生。
+			//
+			// 顺序也有讲究：rows.ndjson 与 journal 同在 stageDir 内，恢复目录会
+			// 在成功后删掉 stageDir，所以必须在 restoreTrees 之前读它。
+			if journal.Rows != "" {
+				rowsPath := filepath.Join(stageDir, filepath.Base(journal.Rows))
+				n, importErr := t.reimportHostRows(rowsPath)
+				if importErr != nil {
+					// 行没恢复回来就不能删 stageDir，否则证据也一起没了。
+					errs = append(errs, fmt.Errorf("回灌归档暂存索引行 %s: %w", rowsPath, importErr))
+					continue
+				}
+				if n > 0 {
+					log.Printf("[traffic] 归档 %d 未提交，已回灌 %d 条索引行", journal.ArchiveID, n)
+				}
+			}
 			if err := restoreTrees(stageDir, moves); err != nil {
 				errs = append(errs, err)
 			}
@@ -2236,7 +2734,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"host":          map[string]any{"type": "string", "description": "按主机过滤（必填；如 '107.172.96.177'、'107.172.96.177:8082' 或 'http://107.172.96.177:8082/path'）"},
+				"host":          map[string]any{"type": "string", "description": "按主机过滤（必填；如 '203.0.113.11'、'203.0.113.11:8082' 或 'http://203.0.113.11:8082/path'）"},
 				"contains":      map[string]any{"type": "string", "description": "URL 子串过滤（可选，如 'api' / 'login'）"},
 				"body_contains": map[string]any{"type": "string", "description": "正文全文搜索（可选，至少 3 个字符），匹配请求/响应的头与正文，如 'password' / 'root:x:0' / '内网测试'"},
 				"limit":         map[string]any{"type": "integer", "description": "每页条数，默认 3，最大 10"},

@@ -24,10 +24,6 @@ var catastrophicBash = []*regexp.Regexp{
 	regexp.MustCompile(`\bdd\b[^\n]*\bof=/dev/(sd|nvme|hd)`),                                       // overwrite a disk
 }
 
-// disallowedAutoBackground lists commands that must never be silently moved to
-// the background on timeout.
-var disallowedAutoBackground = []string{"sleep"}
-
 // NewBash builds the Bash tool: run a shell command with a timeout, optionally in
 // the background.
 func NewBash() CoreTool {
@@ -40,7 +36,7 @@ func NewBash() CoreTool {
 	if !BackgroundTasksDisabled() {
 		props["run_in_background"] = map[string]any{
 			"type":        "boolean",
-			"description": "Run in the background and return immediately; read its output later with TaskOutput or Read, and you are notified when it completes. A foreground command that exceeds its timeout is also moved to the background automatically.",
+			"description": "Run in the background and return immediately; read its output later with TaskOutput or Read, and you are notified when it completes. Without this, a foreground command that exceeds its timeout is terminated (it is NOT silently moved to the background).",
 		}
 		desc += " Set run_in_background to return immediately and read the output later."
 	}
@@ -137,13 +133,13 @@ func runBashManaged(ctx context.Context, tc *ToolContext, command string, timeou
 		return Text(Capture(tc, output)), nil
 	}
 
-	// Timed out while still running.
-	if autoBackgroundAllowed(command) {
-		tc.Tasks.Background(t.ID)
-		return Text(fmt.Sprintf(
-			"Command still running after %s; moved to background as %s. Output file: %s\nUse TaskOutput{task_id:%q} to read its output; you are notified when it completes.",
-			timeout, t.ID, t.OutputPath, t.ID)), nil
-	}
+	// 前台超时：一律终止。
+	//
+	// 这里曾经把超时命令「静默转后台」，结果失控的全目录扫描不会结束，
+	// 变成持续吃满 CPU 的僵尸后台进程（agent 反而收到「已转后台」的假成功，
+	// 不会换策略）。现在只保留显式 run_in_background —— 那是调用方的明确
+	// 意图，会立刻返回并带完成通知；隐式转后台这条路径取消，超时即终止并
+	// 明确报错，让模型拿到反馈后缩小范围重试。
 	out, _ := tc.Tasks.Output(t.ID, 0)
 	tc.Tasks.Kill(t.ID)
 	tc.Tasks.Forget(t.ID)
@@ -187,23 +183,4 @@ func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout t
 		out = "(command produced no output)"
 	}
 	return Text(out), nil
-}
-
-// autoBackgroundAllowed reports whether a timed-out command may be moved to the
-// background instead of being killed.
-func autoBackgroundAllowed(command string) bool {
-	fields := strings.Fields(command)
-	if len(fields) == 0 {
-		return false
-	}
-	base := fields[0]
-	if i := strings.LastIndexAny(base, "/\\"); i >= 0 {
-		base = base[i+1:]
-	}
-	for _, d := range disallowedAutoBackground {
-		if base == d {
-			return false
-		}
-	}
-	return true
 }

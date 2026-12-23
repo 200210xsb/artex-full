@@ -50,6 +50,40 @@ func (d *DB) RecentLogs(limit int) ([]*DBLog, error) {
 	return out, nil
 }
 
+// PruneServerLogs deletes server_logs rows older than cutoff and reports how many
+// went away. Deleting in bounded batches keeps the row locks short and lets
+// autovacuum keep up with the dead tuples — a single huge DELETE on a table this
+// size holds locks and bloats the heap far faster than it reclaims space.
+//
+// maxBatches caps a single sweep so one maintenance tick can never turn into an
+// unbounded delete loop; the next tick simply continues where this one stopped.
+func (d *DB) PruneServerLogs(cutoff time.Time, maxBatches int) (int64, error) {
+	if maxBatches <= 0 {
+		maxBatches = 20
+	}
+	const batch = 5000
+	var total int64
+	for i := 0; i < maxBatches; i++ {
+		res, err := d.ExecContext(context.Background(), `
+			DELETE FROM server_logs
+			 WHERE id IN (
+			   SELECT id FROM server_logs WHERE created_at < $1 ORDER BY id LIMIT $2
+			 )`, cutoff, batch)
+		if err != nil {
+			return total, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return total, err
+		}
+		total += n
+		if n < batch { // drained everything older than cutoff
+			break
+		}
+	}
+	return total, nil
+}
+
 // ListLogsBefore returns up to limit rows with id < beforeID, oldest-first.
 func (d *DB) ListLogsBefore(beforeID int64, limit int) ([]*DBLog, error) {
 	rows, err := d.QueryContext(context.Background(),

@@ -16,13 +16,48 @@ import (
 )
 
 const (
-	TaskArchiveFormatVersion       = 3
+	TaskArchiveFormatVersion       = 4
 	TaskArchiveLegacyFormatVersion = 1
 	TaskArchiveLLMRecordsPath      = "database/llm_records.ndjson"
+	TaskArchiveActivityPath        = "database/activity.ndjson"
+	TaskArchiveSideSessionsPath    = "database/side_question_sessions.ndjson"
 )
+
+// taskArchiveStreamableTables 是允许以独立 NDJSON 文件流式存取的表。
+// activity 与 llm_records 是最容易膨胀的两张表：实测某任务 activity 达
+// 59.9 万行 / 940MB，若整表以 json.RawMessage 驻留内存，压缩阶段会直接把
+// 进程推到 OOM（RSS ~9GB）。白名单同时用于写出与恢复两侧，防止被构造的
+// 归档包借 StreamedTables 注入任意表名。
+// side_question_sessions 行数不多但单行极大：627 实测 1827 行却有 1271MB
+// （snapshot 字段平均 712KB/行，最大 3.2MB）。整表驻留与 activity 同理致命。
+var taskArchiveStreamableTables = map[string]string{
+	"llm_records":            TaskArchiveLLMRecordsPath,
+	"activity":               TaskArchiveActivityPath,
+	"side_question_sessions": TaskArchiveSideSessionsPath,
+}
 
 func IsTaskArchiveFormatSupported(version int) bool {
 	return version >= TaskArchiveLegacyFormatVersion && version <= TaskArchiveFormatVersion
+}
+
+// TaskArchiveStreamPath returns the canonical in-package path for a streamed
+// table, or "" when that table is not streamable.
+func TaskArchiveStreamPath(table string) string {
+	return taskArchiveStreamableTables[table]
+}
+
+// TaskArchiveStreamPathAllowed reports whether table may be streamed and whether
+// relative is exactly the canonical path for it. Both checks matter: the archive
+// is an external file, so a tampered manifest must not redirect reads elsewhere
+// in the extracted tree nor introduce an arbitrary INSERT target.
+func TaskArchiveStreamPathAllowed(table, relative string) bool {
+	want, ok := taskArchiveStreamableTables[table]
+	return ok && relative == want
+}
+
+// TaskArchiveStreamTables lists streamable table names in a stable order.
+func TaskArchiveStreamTables() []string {
+	return []string{"llm_records", "activity", "side_question_sessions"}
 }
 
 const (
@@ -543,6 +578,9 @@ func (d *DB) SnapshotTaskArchive(taskID int64) (*TaskArchiveSnapshot, error) {
 	return d.snapshotTaskArchive(taskID, nil)
 }
 
+// ArchiveActivityPath exposes where a streamed activity table is written.
+func ArchiveActivityPath() string { return TaskArchiveActivityPath }
+
 // SnapshotTaskArchiveWithLLMRecords streams the heavyweight record history to
 // llmRecords while all other task-owned data is read from the same repeatable
 // PostgreSQL snapshot.
@@ -550,10 +588,25 @@ func (d *DB) SnapshotTaskArchiveWithLLMRecords(taskID int64, llmRecords io.Write
 	if llmRecords == nil {
 		return nil, errors.New("nil LLM record archive writer")
 	}
-	return d.snapshotTaskArchive(taskID, llmRecords)
+	return d.snapshotTaskArchive(taskID, map[string]io.Writer{"llm_records": llmRecords})
 }
 
-func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchiveSnapshot, error) {
+// SnapshotTaskArchiveWithStreams streams several heavyweight tables, each to its
+// own writer, from one repeatable PostgreSQL snapshot. Tables absent from the
+// map are still serialized inline into manifest.json.
+func (d *DB) SnapshotTaskArchiveWithStreams(taskID int64, streams map[string]io.Writer) (*TaskArchiveSnapshot, error) {
+	for name, w := range streams {
+		if _, ok := taskArchiveStreamableTables[name]; !ok {
+			return nil, fmt.Errorf("table %q cannot be streamed", name)
+		}
+		if w == nil {
+			return nil, fmt.Errorf("nil archive writer for streamed table %q", name)
+		}
+	}
+	return d.snapshotTaskArchive(taskID, streams)
+}
+
+func (d *DB) snapshotTaskArchive(taskID int64, streams map[string]io.Writer) (*TaskArchiveSnapshot, error) {
 	tx, err := d.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return nil, err
@@ -601,14 +654,14 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 	counts := make(map[string]int64, len(queries))
 	streamedTables := map[string]string{}
 	for _, query := range queries {
-		if query.name == "llm_records" && llmRecords != nil {
-			count, err := streamArchiveRows(tx, llmRecords, query.query, query.args...)
+		if writer, ok := streams[query.name]; ok {
+			count, err := streamArchiveRows(tx, writer, query.query, query.args...)
 			if err != nil {
 				return nil, fmt.Errorf("snapshot %s: %w", query.name, err)
 			}
 			tables[query.name] = json.RawMessage("[]")
 			counts[query.name] = count
-			streamedTables[query.name] = TaskArchiveLLMRecordsPath
+			streamedTables[query.name] = taskArchiveStreamableTables[query.name]
 			continue
 		}
 		raw, count, err := queryArchiveRows(tx, query.query, query.args...)

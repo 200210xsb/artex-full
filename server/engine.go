@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -142,6 +143,17 @@ type Engine struct {
 	stamped      sync.Map // taskID -> bool, first_run_at 是否已盖章(本进程内只盖一次)
 	inflight     sync.Map // taskID -> *int64, 在跑的 planner.Plan + worker.Execute 计数(用于 drain)
 	coordStarted sync.Map // taskID -> bool, deadline 协调器是否已启动(Run/reload 去重)
+
+	// runGate 限制整个进程同时执行的 agent run 数（跨所有任务）。
+	// 为什么需要它：workers 是「每个任务」的 worker 数，不是全局上限——重启时
+	// 所有任务一起恢复运行，5 个任务 × 3 worker 就会瞬间拉起 15 个 run，
+	// 每个都要连 MCP 并加载 LLM 上下文。627 的三次 OOM 就是这么来的：
+	// 09:42:39 杀掉 anon-rss 8.2 GB 的进程后，09:42:42 一启动就
+	// "reloaded 5 task(s)"，随即多个 worker 同时领取意图，再次顶满。
+	// 与 inflight 的区别：inflight 是「按任务的在途计数，用于删除 drain」，
+	// 语义不同，不能复用（复用会让删除屏障误判）。
+	runGate chan struct{}
+	running atomic.Int64 // 当前在跑的 run 数（仅用于状态展示）
 
 	// resolve returns a task's dedicated planner/worker (wired by the server as the
 	// authoritative task-router). nil,nil means this task is deliberately unavailable
@@ -363,6 +375,59 @@ func (e *Engine) LastActivity(taskID string) int64 {
 // BeginLLMCall/EndLLMCall track actual provider calls separately from the
 // scheduler's task-operation counter. A task can have live loops while all of
 // them are waiting for a trigger; that state must remain idle in the UI.
+
+// runGateLimit 返回全局同时执行的 agent run 上限。
+//
+// 取值依据（实测）：单 run 的 MCP 子进程约 249 MB（5 个 python ≈ 27.6 MB +
+// 1 个 Chromium ≈ 111 MB），加上 LLM 上下文与工具结果缓冲，单 run 峰值数百 MB。
+// workers=3 已允许单任务 3 路并发；再乘上任务数就是全部负载。627 OOM 时
+// 6 个 run 同时跑、进程 anon-rss 顶到 8.2 GB（机器 10.7 GB、无 swap）。
+//
+// 取 9 = 3 个任务 × 3 worker：让三个任务都能按配置满跑，第四个任务排队。
+// 这样既保住「多任务并行」这个产品行为，又把突发上限从 15 降到 9，
+// 再叠加 MCP 子进程闸门（24）就不会重现那条 8.2 GB 曲线。
+func runGateLimit() int {
+	if v := strings.TrimSpace(os.Getenv("ARTEX_RUN_CONCURRENCY")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 9
+}
+
+// acquireRunGate 占一个全局 run 名额，排队等待而不是拒绝：
+// 意图一旦被领取就必须执行完（丢弃会让 frontier 状态错乱），
+// 所以这里只能阻塞。ctx 取消时立刻返回 false，调用方负责回退意图状态。
+func (e *Engine) acquireRunGate(ctx context.Context) bool {
+	if e.runGate == nil {
+		return true
+	}
+	select {
+	case e.runGate <- struct{}{}:
+		e.running.Add(1)
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// releaseRunGate 归还名额。
+func (e *Engine) releaseRunGate() {
+	if e.runGate == nil {
+		return
+	}
+	select {
+	case <-e.runGate:
+		e.running.Add(-1)
+	default:
+	}
+}
+
+// RunGateSnapshot 返回当前在跑数与上限（状态接口用）。
+func (e *Engine) RunGateSnapshot() (running, limit int) {
+	return int(e.running.Load()), cap(e.runGate)
+}
+
 func (e *Engine) BeginLLMCall(taskID string) {
 	v, _ := e.llmCalls.LoadOrStore(taskID, new(int64))
 	atomic.AddInt64(v.(*int64), 1)
@@ -388,6 +453,7 @@ func (e *Engine) touch(taskID string) { e.lastAct.Store(taskID, time.Now().Unix(
 
 func NewEngine(m *Manager) *Engine {
 	return &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
+		runGate:    make(chan struct{}, runGateLimit()),
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
 		work: map[int64]*workExecution{}, steerBox: map[int64][]string{},
 		runtimes: map[string]*taskRuntime{}}
@@ -474,6 +540,22 @@ func (e *Engine) releaseWorkControl(intentID int64, run *workExecution, action s
 		current.action = ""
 	}
 	e.workMu.Unlock()
+}
+
+// maxIntentResumes 是单个意图允许自动续跑的次数上限。
+//
+// 续跑让「跑满预算但没做完」的意图能从 transcript 断点继续，而不是被规划者重派一个
+// 新意图从头再来（#615 里同一句意图被重派过 17 次）。但没有上限时，一个永远做不完
+// 的意图会无限续跑、把预算烧穿，所以超过上限就落回 exhausted 交回规划者决策。
+const maxIntentResumes = 3
+
+// resumeStateFor 根据「这是第几次续跑」决定预算用尽后的意图状态。
+// 纯函数：只做判定，不碰库，便于单测。
+func resumeStateFor(resumeCount int) string {
+	if resumeCount <= maxIntentResumes {
+		return "open"
+	}
+	return "exhausted"
 }
 
 func transitionIntentState(store *db.ExplorationStore, intentID int64, expected, state string) error {
@@ -890,6 +972,12 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			log.Printf("[planner] task %s 规划出错: %v", t.ID, err)
 		case met:
 			log.Printf("[planner] task %s 判定目标达成: %s", t.ID, reason)
+			// 硬闸（见 server/hardgate.go）：目标全 met 但一条已确认漏洞都没有时，不置 done，
+			// 转暂停等人工确认——否则"覆盖结论式达成"会把没找到东西的任务永久钉成完成。
+			if n := t.findingCount(); n == 0 {
+				e.pauseForNoFindings(t)
+				break
+			}
 			// 所有目标达成 → 持久化任务状态为 done（前端 DTO 会优先展示该终态）。
 			if err := e.m.SetTaskStatus(t.ID, "done"); err != nil {
 				log.Printf("[planner] task %s 标记完成落库失败: %v", t.ID, err)
@@ -986,6 +1074,17 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 // must already hold one task-operation admission for the whole sequence so a delete
 // cannot observe quiescence between the LLM return and the final DB writes.
 func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *agent.Worker, intent *db.Node, requestID, message string) bool {
+	// 全局并发闸门：超过上限就在这儿排队，等前面的 run 结束再进去。
+	// 放在最前面（早于任何内存分配与 MCP 连接）才能真正压住峰值。
+	if !e.acquireRunGate(ctx) {
+		// ctx 已取消：把刚领取的意图退回 open，避免它卡在 running 无人认领。
+		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 排队取消后回退失败: %v", name, t.ID, intent.ID, err)
+		}
+		return true
+	}
+	defer e.releaseRunGate()
+
 	hasChatMessage := message != ""
 	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 	e.touch(t.ID)
@@ -1142,12 +1241,24 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	switch {
 	case err != nil:
 		state = "blocked"
-	case reason == harness.ReasonMaxTurns:
-		state = "exhausted"
-		log.Printf("[worker %s] intent %d 撞步数上限(exhausted)，本次写回 %s", name, intent.ID, wrote)
-	case reason == harness.ReasonTimeout:
-		state = "exhausted"
-		log.Printf("[worker %s] intent %d 运行超时(exhausted)，收尾后写回 %s", name, intent.ID, wrote)
+	case reason == harness.ReasonMaxTurns || reason == harness.ReasonTimeout:
+		// 预算用尽 ≠ 方向错。默认退回 open 让 worker 从 transcript 断点续跑（run 秒数
+		// 只是分段点，不是终点）；超过续跑上限才落 exhausted，把「试过但没真正做完、
+		// 该换角度」的信号交回规划者。settlement 已经写回的结果不会丢。
+		n, berr := t.Store.BumpIntentResume(intent.ID)
+		if berr != nil {
+			log.Printf("[worker %s] intent %d 续跑计数失败，按 exhausted 处理: %v", name, intent.ID, berr)
+			state = "exhausted"
+		} else {
+			state = resumeStateFor(n)
+			if state == "open" {
+				log.Printf("[worker %s] intent %d 预算用尽，自动续跑(第 %d/%d 次)，本次写回 %s",
+					name, intent.ID, n, maxIntentResumes, wrote)
+			} else {
+				log.Printf("[worker %s] intent %d 预算用尽且续跑已达上限 %d 次(exhausted)，本次写回 %s",
+					name, intent.ID, maxIntentResumes, wrote)
+			}
+		}
 	}
 	if state == "blocked" && isTaskLLMChainExhausted(err) {
 		_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMQuota)

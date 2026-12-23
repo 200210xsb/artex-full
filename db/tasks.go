@@ -548,6 +548,10 @@ ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC NULLS LAST, id DESC`)
 type TaskPatch struct {
 	Name   *string
 	Pinned *bool
+	// TimeoutSeconds 是任务级总时长上限（秒，0=不限时）。nil=本次不改。
+	// deadline_at 由首次真正执行时按 first_run_at+timeout_seconds 计算，
+	// 所以改完只对「尚未首跑」或「重新准入」的任务立即生效。
+	TimeoutSeconds *int
 	// AgentKey 是本任务绑定的【专项 agent】。SetAgentKey=true 时才生效:
 	// AgentKey=nil 表示「解绑」(回到默认行为),非 nil 表示绑定到该 agent。
 	SetAgentKey bool
@@ -579,6 +583,7 @@ func (d *DB) UpdateTask(id int64, patch TaskPatch) (*Task, error) {
 		}
 	}
 	task, err := scanTask(d.QueryRow(`UPDATE tasks SET
+	timeout_seconds = CASE WHEN $7::boolean THEN $8::int ELSE timeout_seconds END,
 	name = CASE WHEN $2::boolean THEN $3 ELSE name END,
 	pinned_at = CASE
 		WHEN $4::boolean IS NULL THEN pinned_at
@@ -587,7 +592,8 @@ func (d *DB) UpdateTask(id int64, patch TaskPatch) (*Task, error) {
 	END,
 	agent_key = CASE WHEN $5::boolean THEN $6::text ELSE agent_key END
 WHERE id=$1 AND deleted_at IS NULL
-RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned, patch.SetAgentKey, agentKey))
+RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned, patch.SetAgentKey, agentKey,
+		patch.TimeoutSeconds != nil, patch.TimeoutSeconds))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

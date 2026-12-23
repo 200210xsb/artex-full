@@ -119,6 +119,12 @@ func TestIsQuotaExhaustedError(t *testing.T) {
 		`HTTP status 402 Payment Required`,
 		`账户余额不足，请充值`,
 		`credit balance is too low`,
+		// 403 是"重载"状态码：网关常用它表达余额/账单耗尽，而不是权限问题。
+		// 生产上确实出现过 403 budget_exceeded 卡住整个任务的情况，所以带明确
+		// 余额/账单字样的 403 必须能触发切 provider。纯权限的 403（forbidden、
+		// invalid api key）仍留在 negative 里。
+		`HTTP status 403: billing_hard_limit_reached`,
+		`HTTP status 403: {"error":{"message":"insufficient balance","type":"billing_error"}}`,
 	}
 	for _, message := range positive {
 		if !isQuotaExhaustedError(errors.New(message)) {
@@ -134,7 +140,6 @@ func TestIsQuotaExhaustedError(t *testing.T) {
 		`HTTP status 401: invalid api key`,
 		`HTTP status 401: insufficient_quota`,
 		`HTTP status 403: forbidden`,
-		`HTTP status 403: billing_hard_limit_reached`,
 		`HTTP status 500: internal server error`,
 		`HTTP status 503: quota_exceeded`,
 		`dial tcp: network is unreachable`,

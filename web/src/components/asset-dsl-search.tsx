@@ -170,14 +170,6 @@ const DSL_FIELDS: { name: string; desc: string; ops: { op: string; desc: string 
   },
   { name: "company_id", desc: "归属企业 ID（整数）", ops: [{ op: "==", desc: "等于" }] },
   { name: "task_id", desc: "来源任务 ID（整数）", ops: [{ op: "==", desc: "等于" }] },
-  {
-    name: "untested",
-    desc: "是否未被事实锚点覆盖（true=未测）",
-    ops: [
-      { op: "==", desc: "等于（true=未测 / false=已测）" },
-      { op: "!=", desc: "不等于" },
-    ],
-  },
 ];
 
 const LOGIC_OPS = [

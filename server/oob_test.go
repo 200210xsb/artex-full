@@ -180,8 +180,17 @@ func TestOOBHandlers(t *testing.T) {
 	if code != 200 || len(hl["hits"].([]any)) != 0 {
 		t.Errorf("unknown session hits should be empty 200, got %d", code)
 	}
+	// capability 对不存在的会话改为 404（契约变更，已确认）。
+	//
+	// 原契约是"返回 200 + level 0 + 尚无回连证据"。实测发现这会让不存在的会话
+	// （session_id=1 / abc / ../../etc/passwd）全部渲染成"这个会话存在、只是还没
+	// 回连"，据此反复投喂一个根本不存在的会话；而同一子系统的 payloads 对同样的
+	// 输入返回 404 会话不存在。现改为跟随 payloads 的口径。
+	//
+	// hits 仍保持 200 + 空列表：它是列表接口，空列表本身就是合法结果，
+	// 本次不为它引入行为变更。
 	code, _ = do("capability-unknown", s.oobCapability, get("/api/oob/capability?session_id=__nope__"))
-	if code != 200 {
-		t.Errorf("unknown session capability should be 200 with L0, got %d", code)
+	if code != 404 {
+		t.Errorf("不存在的会话，capability 应返回 404（原为 200），实得 %d", code)
 	}
 }

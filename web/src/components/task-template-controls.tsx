@@ -33,14 +33,7 @@ import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetT
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import {
-  createTaskTemplateWithAgent,
-  listTaskAgents,
-  updateTaskTemplateWithAgent,
-  type TaskAgent,
-  type TaskTemplateWithAgent,
-} from "@/lib/task-agent-api";
-import type { AssetInterceptRuleInput, TaskCategory } from "@/lib/types";
+import type { AssetInterceptRuleInput, TaskCategory, TaskTemplate } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 interface TemplateDraft {
@@ -49,20 +42,18 @@ interface TemplateDraft {
   goal: string;
   categoryID: number | null;
   interceptRules: AssetInterceptRuleInput[];
-  // agentKey 是模板级【专项 agent】绑定;null=不带(用模板建任务时不带专项 agent)。
-  agentKey: string | null;
 }
 
 // TemplateSeed 是「另存为模板」时从创建表单带入的初值。
-type TemplateSeed = Pick<TemplateDraft, "description" | "goal" | "categoryID" | "interceptRules" | "agentKey">;
+type TemplateSeed = Pick<TemplateDraft, "description" | "goal" | "categoryID" | "interceptRules">;
 
 interface TaskTemplateManagerProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  templates: TaskTemplateWithAgent[];
+  templates: TaskTemplate[];
   seed: TemplateSeed | null;
-  onCreated: (template: TaskTemplateWithAgent) => void;
-  onUpdated: (template: TaskTemplateWithAgent) => void;
+  onCreated: (template: TaskTemplate) => void;
+  onUpdated: (template: TaskTemplate) => void;
   onDeleted: (id: number) => void;
 }
 
@@ -72,17 +63,15 @@ const emptyDraft = (): TemplateDraft => ({
   goal: "",
   categoryID: null,
   interceptRules: [],
-  agentKey: null,
 });
 
-function templateDraft(template: TaskTemplateWithAgent): TemplateDraft {
+function templateDraft(template: TaskTemplate): TemplateDraft {
   return {
     name: template.name,
     description: template.description,
     goal: template.goal,
     categoryID: template.category_id ?? null,
     interceptRules: template.intercept_rules ?? [],
-    agentKey: template.agent_key ?? null,
   };
 }
 
@@ -101,7 +90,6 @@ function TaskTemplateManager({
   const [deleteOpen, setDeleteOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
-  const [agents, setAgents] = React.useState<TaskAgent[]>([]); // 可用的专项 agent 列表
   const wasOpen = React.useRef(false);
 
   React.useEffect(() => {
@@ -110,9 +98,6 @@ function TaskTemplateManager({
       .taskCategories()
       .then(setCategories)
       .catch(() => setCategories([]));
-    listTaskAgents()
-      .then(setAgents)
-      .catch(() => setAgents([]));
   }, [open]);
 
   React.useEffect(() => {
@@ -125,7 +110,6 @@ function TaskTemplateManager({
           goal: seed.goal,
           categoryID: seed.categoryID,
           interceptRules: seed.interceptRules,
-          agentKey: seed.agentKey,
         });
       } else if (templates[0]) {
         setSelectedID(templates[0].id);
@@ -138,7 +122,7 @@ function TaskTemplateManager({
     wasOpen.current = open;
   }, [open, seed, templates]);
 
-  const selectTemplate = (template: TaskTemplateWithAgent) => {
+  const selectTemplate = (template: TaskTemplate) => {
     setSelectedID(template.id);
     setDraft(templateDraft(template));
   };
@@ -165,8 +149,6 @@ function TaskTemplateManager({
       intercept_rules: draft.interceptRules
         .map((r) => ({ ...r, pattern: r.pattern.trim() }))
         .filter((r) => r.pattern !== ""),
-      // 模板级专项 agent:null=不带(用模板建任务时不带专项 agent)。
-      agent_key: draft.agentKey || null,
     };
     if (!input.name || !input.description || !input.goal) {
       toast.error("请填写模板名称、描述和目标");
@@ -175,13 +157,13 @@ function TaskTemplateManager({
     setSaving(true);
     try {
       if (selectedID == null) {
-        const created = await createTaskTemplateWithAgent(input);
+        const created = await api.createTaskTemplate(input);
         onCreated(created);
         setSelectedID(created.id);
         setDraft(templateDraft(created));
         toast.success("模板已创建");
       } else {
-        const updated = await updateTaskTemplateWithAgent(selectedID, input);
+        const updated = await api.updateTaskTemplate(selectedID, input);
         onUpdated(updated);
         setDraft(templateDraft(updated));
         toast.success("模板已更新");
@@ -307,28 +289,6 @@ function TaskTemplateManager({
                   <FieldDescription>应用模板时预填此分类（可再改）。</FieldDescription>
                 </Field>
                 <Field>
-                  <FieldLabel htmlFor="task-template-agent">专项 Agent</FieldLabel>
-                  <NativeSelect
-                    id="task-template-agent"
-                    className="w-full"
-                    value={draft.agentKey ?? ""}
-                    onChange={(event) =>
-                      patchDraft({ agentKey: event.target.value === "" ? null : event.target.value })
-                    }
-                  >
-                    <NativeSelectOption value="">不指定（用模板建任务时不带专项 Agent）</NativeSelectOption>
-                    {agents.map((agent) => (
-                      <NativeSelectOption key={agent.key} value={agent.key}>
-                        {agent.name || agent.key}
-                        {agent.description ? ` — ${agent.description}` : ""}
-                      </NativeSelectOption>
-                    ))}
-                  </NativeSelect>
-                  <FieldDescription>
-                    应用模板时自动带上该专项 Agent（其当前提示词会作为专项指引注入任务的系统提示词）。
-                  </FieldDescription>
-                </Field>
-                <Field>
                   <FieldLabel>任务级拦截 / 允许规则</FieldLabel>
                   <AssetInterceptRulesEditor
                     value={draft.interceptRules}
@@ -389,11 +349,9 @@ interface TaskTemplateControlsProps {
   goal: string;
   categoryID?: number;
   interceptRules?: AssetInterceptRuleInput[];
-  // agentKey 是当前创建表单里已选的专项 agent;「另存为模板」时带入模板。
-  agentKey?: string;
   selectedTemplateID: number | null;
   onSelectedTemplateIDChange: (id: number | null) => void;
-  onApply: (template: TaskTemplateWithAgent) => void;
+  onApply: (template: TaskTemplate) => void;
   portalContainer?: React.RefObject<HTMLElement | null>;
 }
 
@@ -402,24 +360,22 @@ export function TaskTemplateControls({
   goal,
   categoryID,
   interceptRules,
-  agentKey,
   selectedTemplateID,
   onSelectedTemplateIDChange,
   onApply,
   portalContainer,
 }: TaskTemplateControlsProps) {
-  const [templates, setTemplates] = React.useState<TaskTemplateWithAgent[]>([]);
+  const [templates, setTemplates] = React.useState<TaskTemplate[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [templateInputValue, setTemplateInputValue] = React.useState("");
-  const [pendingTemplate, setPendingTemplate] = React.useState<TaskTemplateWithAgent | null>(null);
+  const [pendingTemplate, setPendingTemplate] = React.useState<TaskTemplate | null>(null);
   const [managerOpen, setManagerOpen] = React.useState(false);
   const [managerSeed, setManagerSeed] = React.useState<TemplateSeed | null>(null);
 
   const loadTemplates = React.useCallback(async () => {
     setLoading(true);
     try {
-      // 后端在模板 JSON 里返回 agent_key(可为 null);此处做一次结构化收窄。
-      setTemplates((await api.taskTemplates()) as TaskTemplateWithAgent[]);
+      setTemplates(await api.taskTemplates());
     } catch (error) {
       setTemplates([]);
       toast.error(`加载模板失败：${(error as Error).message}`);
@@ -441,13 +397,13 @@ export function TaskTemplateControls({
     setTemplateInputValue(selectedTemplate?.name ?? "");
   }, [selectedTemplate]);
 
-  const applyTemplate = (template: TaskTemplateWithAgent) => {
+  const applyTemplate = (template: TaskTemplate) => {
     onApply(template);
     onSelectedTemplateIDChange(template.id);
     setPendingTemplate(null);
   };
 
-  const chooseTemplate = (template: TaskTemplateWithAgent | null) => {
+  const chooseTemplate = (template: TaskTemplate | null) => {
     if (!template) {
       setTemplateInputValue("");
       onSelectedTemplateIDChange(null);
@@ -468,7 +424,7 @@ export function TaskTemplateControls({
     setManagerOpen(true);
   };
 
-  const upsertTemplate = (template: TaskTemplateWithAgent) => {
+  const upsertTemplate = (template: TaskTemplate) => {
     setTemplates((current) => [template, ...current.filter((item) => item.id !== template.id)]);
   };
 
@@ -501,7 +457,6 @@ export function TaskTemplateControls({
                   goal,
                   categoryID: categoryID ?? null,
                   interceptRules: interceptRules ?? [],
-                  agentKey: agentKey ?? null,
                 })
               }
             >

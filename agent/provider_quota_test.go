@@ -25,6 +25,10 @@ func TestIsQuotaExhaustedMessage(t *testing.T) {
 		`billing_not_active`,
 		`credit balance is too low`,
 		`账户余额不足，请充值`,
+		`openai-responses: status 403: {"code":"INSUFFICIENT_BALANCE","message":"Insufficient account balance"}`,
+		`openai-responses: status 403: {"error":{"code":"INSUFFICIENT_BALANCE"}}`,
+		`openai-responses: status 403: {"error":{"message":"insufficient balance","type":"billing_error"}}`,
+		`HTTP 403: billing_hard_limit_reached`,
 	}
 	for _, message := range positive {
 		if !IsQuotaExhaustedMessage(message) {
@@ -42,9 +46,10 @@ func TestIsQuotaExhaustedMessage(t *testing.T) {
 		`rate_limit_exceeded: requests per second`,
 		`status 401: invalid api key`,
 		`status 401: insufficient_quota`,
-		`HTTP 403: billing_hard_limit_reached`,
 		`status 500: internal server error`,
 		`status=503: insufficient_quota`,
+		`status 403: permission denied`,
+		`status 403: invalid api key`,
 		`context length exceeded`,
 	}
 	for _, message := range negative {

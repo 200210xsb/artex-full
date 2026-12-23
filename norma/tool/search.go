@@ -379,7 +379,18 @@ type grepHit struct {
 	count int
 }
 
+// maxGrepFileBytes 是单文件读取上限，与 rg 后端的 --max-filesize 保持一致。
+//
+// 后备实现把整个文件读进内存再匹配，没有上限时一个 3GB 的 sqlite 就是一次
+// 3GB 分配（isBinary 也得读完才能判断是否二进制）。100M 而非更小的值，是为了
+// 不静默跳过正常的大日志文件 —— 跳过会让调用方误以为「没有匹配」。
+// 这类超过 100M 的文件基本都是数据库/镜像，本来也不是文本搜索的目标。
+const maxGrepFileBytes = 100 << 20 // 100 MiB
+
 func scanFile(path, base string, re *regexp.Regexp, mode string, showLines, multiline bool, before, after int) *grepHit {
+	if st, err := os.Stat(path); err == nil && st.Size() > maxGrepFileBytes {
+		return nil
+	}
 	data, err := os.ReadFile(path)
 	if err != nil || isBinary(data) {
 		return nil

@@ -469,16 +469,16 @@ func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, userMe
 	if len(userMessage) == 1 {
 		ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: userMessage[0]})
 	}
-	go s.runConversationTurn(ctx, cancel, c, msg, busyKey)
+	go func() { s.runConversationTurn(ctx, cancel, c, msg, busyKey) }()
 }
 
 // runConversationSync runs ONE agent turn on a conversation and BLOCKS until the
 // run ends (clearing busyKey). runConversation wraps it in a goroutine for the
 // fire-and-forget chat path; the P3 trigger queue calls it directly so it can wait
 // for completion before starting the next queued fire for the same agent.
-func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string) {
+func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string) string {
 	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
-	s.runConversationTurn(ctx, cancel, c, msg, busyKey)
+	return s.runConversationTurn(ctx, cancel, c, msg, busyKey)
 }
 
 // Register cancellation before returning 202, so an immediate stop/delete cannot
@@ -493,7 +493,11 @@ func (s *Server) conversationRunContext(id int64, busyKey string) (context.Conte
 	return ctx, cancel
 }
 
-func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string) {
+// runConversationTurn runs one agent turn and reports how it ended:
+// convOutcomeCompleted / convOutcomeModelError (provider/API failure — the run may
+// be worth retrying) / convOutcomeStopped (cancel, manual stop) / convOutcomeFailed.
+func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string) string {
+	outcome := convOutcomeFailed
 	defer func() {
 		cancel(agent.AbortChatTurnFinished)
 		s.chatMu.Lock()
@@ -514,7 +518,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 			if err := s.m.pg.FailPendingRetestForConversation(c.ID, "复测状态读取失败，请重新发起"); err != nil {
 				log.Printf("[conv %d] seal retest: %v", c.ID, err)
 			}
-			return
+			return convOutcomeFailed
 		}
 		if r != nil && r.Status == "pending" {
 			defer func() {
@@ -524,26 +528,26 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 				s.finishRetest(r.ID, finishStatus, finishReason)
 			}()
 			if ctx.Err() != nil {
-				return
+				return convOutcomeStopped
 			}
 			started, err := s.m.pg.StartFindingRetest(ctx, r.ID)
 			if err != nil {
 				finishReason = err.Error()
-				return
+				return convOutcomeFailed
 			}
 			if !started {
-				return
+				return convOutcomeFailed
 			}
 		}
 	}
 	if ctx.Err() != nil {
-		return
+		return convOutcomeStopped
 	}
 	// precedence: the conversation agent's own binding → this conversation's pin → global.
 	ca := s.resolveChatAgent(c)
 	if ca == nil {
 		finishReason = s.chatUnavailableReason()
-		return
+		return convOutcomeFailed
 	}
 	pg := s.m.pg
 	maxTurns := s.agentMaxTurns(c.AgentKey)
@@ -565,11 +569,16 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		if ctx.Err() == nil {
 			_, _ = pg.AppendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true,
 				Summary: "（出错：" + err.Error() + "）", Detail: err.Error()})
+			outcome = convOutcomeModelError
+		} else {
+			outcome = convOutcomeStopped
 		}
 	} else {
 		finishStatus, finishReason = "completed", ""
+		outcome = convOutcomeCompleted
 	}
 	_ = pg.TouchConversation(c.ID)
+	return outcome
 }
 
 // triggerBehavior is an agent's cached P3 trigger post-processing策略 (see the
@@ -608,14 +617,21 @@ func (s *Server) readTriggerBehavior(agentKey string) triggerBehavior {
 // merging by task / all / none); parallel → run each fire in its own concurrent
 // conversation up to trigger_max_parallel. Distinct agents always run concurrently.
 func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string) {
+	s.enqueueTriggeredRun(triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable})
+}
+
+// enqueueTriggeredRun pushes one fire into the agent's queue and pumps it. Split
+// out of StartTriggeredRun so the failure-retry path can re-enqueue an item with
+// its attempt counter intact instead of rebuilding it from the trigger text.
+func (s *Server) enqueueTriggeredRun(item triggeredRun) {
 	if s.m.pg == nil || s.chatAgentRef() == nil {
 		return
 	}
-	cfg := s.readTriggerBehavior(agentKey) // DB read BEFORE the lock (never under queueMu)
+	cfg := s.readTriggerBehavior(item.agentKey) // DB read BEFORE the lock (never under queueMu)
 	s.queueMu.Lock()
-	s.triggerCfg[agentKey] = cfg
-	s.triggerQ[agentKey] = append(s.triggerQ[agentKey], triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable})
-	s.pumpLocked(agentKey)
+	s.triggerCfg[item.agentKey] = cfg
+	s.triggerQ[item.agentKey] = append(s.triggerQ[item.agentKey], item)
+	s.pumpLocked(item.agentKey)
 	s.queueMu.Unlock()
 }
 
@@ -646,7 +662,16 @@ func (s *Server) pumpLocked(agentKey string) {
 // runAndPump runs one fire to completion, then decrements the active counter and
 // re-pumps to fill the freed slot (cleaning up the agent's maps when fully idle).
 func (s *Server) runAndPump(agentKey string, item triggeredRun) {
-	s.runTriggeredRun(item)
+	outcome := s.runTriggeredRun(item)
+	if s.retryTriggeredRun(item, outcome) {
+		// Release the slot only. The retry is re-queued later (after its backoff)
+		// by enqueueTriggerRetry, and pumpLocked re-takes the slot then — pumping
+		// here would be a no-op on an empty queue and only obscures the invariant.
+		s.queueMu.Lock()
+		s.triggerActive[agentKey]--
+		s.queueMu.Unlock()
+		return
+	}
 	s.queueMu.Lock()
 	s.triggerActive[agentKey]--
 	if s.triggerActive[agentKey] <= 0 && len(s.triggerQ[agentKey]) == 0 {
@@ -795,7 +820,8 @@ func mergeAllRuns(items []triggeredRun) triggeredRun {
 // runTriggeredRun creates the conversation for one queued fire, records the human
 // turn, and runs it synchronously (blocks until the run ends). recover keeps a
 // panic from killing the drain loop and wedging the agent's queue.
-func (s *Server) runTriggeredRun(item triggeredRun) {
+func (s *Server) runTriggeredRun(item triggeredRun) (outcome string) {
+	outcome = convOutcomeFailed
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[trigger] run for %s panicked: %v", item.agentKey, r)
@@ -805,7 +831,7 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 	c, err := pg.CreateConversation(item.agentKey, firstLine(item.title, 60), nil)
 	if err != nil {
 		log.Printf("[trigger] create conversation for %s failed: %v", item.agentKey, err)
-		return
+		return convOutcomeFailed
 	}
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires
 	if _, err := pg.AppendConvActivity(c.ID, db.Activity{Worker: item.agentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg}); err != nil {
@@ -815,7 +841,7 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 	s.chatMu.Lock()
 	s.chatBusy[busyKey] = true
 	s.chatMu.Unlock()
-	s.runConversationSync(c, msg, busyKey)
+	return s.runConversationSync(c, msg, busyKey)
 }
 
 // firstLine returns a single-line, length-capped preview (shared with summaries).

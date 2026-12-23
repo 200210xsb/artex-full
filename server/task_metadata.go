@@ -24,6 +24,8 @@ type taskMetadataRequest struct {
 	Name     *string `json:"name"`
 	Pinned   *bool   `json:"pinned"`
 	AgentKey *string `json:"agent_key"`
+	// TimeoutSeconds 任务级总时长上限（秒，0=不限时）；null=不改。
+	TimeoutSeconds *int `json:"timeout_seconds"`
 }
 
 // decodeTaskMetadataRequest 读取并解析请求体,返回「agent_key 是否出现」。
@@ -68,8 +70,12 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if request.Name == nil && request.Pinned == nil && !agentKeyPresent {
-		writeErr(w, http.StatusBadRequest, "至少需要提供 name、pinned 或 agent_key")
+	if request.Name == nil && request.Pinned == nil && !agentKeyPresent && request.TimeoutSeconds == nil {
+		writeErr(w, http.StatusBadRequest, "至少需要提供 name、pinned、agent_key 或任务时长上限")
+		return
+	}
+	if request.TimeoutSeconds != nil && *request.TimeoutSeconds < 0 {
+		writeErr(w, http.StatusBadRequest, "任务时长上限不能为负（0=不限时）")
 		return
 	}
 	if request.Name != nil {
@@ -84,7 +90,7 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		}
 		request.Name = &name
 	}
-	patch := db.TaskPatch{Name: request.Name, Pinned: request.Pinned}
+	patch := db.TaskPatch{Name: request.Name, Pinned: request.Pinned, TimeoutSeconds: request.TimeoutSeconds}
 	if agentKeyPresent {
 		key, err := s.validateTaskAgentKey(request.AgentKey)
 		if err != nil {

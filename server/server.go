@@ -23,7 +23,6 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/device"
 	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/llmhunt"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/report"
@@ -41,15 +40,9 @@ var BuildVersion = "1.0.0"
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
-	// llmHunt 是"大模型资产测绘"的扫描器（进程内单例，同一时刻只允许一次扫描）。
-	llmHunt *llmhunt.Scanner
-	// llmGH 是 GitHub 公开仓库的密钥狩猎器（不接触被测站点）。
-	llmGH *llmhunt.GitHubKeyHunter
-	// llmVerify 负责密钥可用性验证（只在显式确认时调用）。
-	llmVerify *llmhunt.Verifier
-	m         *Manager
-	engine    *Engine
-	ctx       context.Context
+	m      *Manager
+	engine *Engine
+	ctx    context.Context
 
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
@@ -152,6 +145,7 @@ type triggeredRun struct {
 	taskDesc  string // 任务描述(任务级,同任务相同);合并时只渲染一次
 	taskGoal  string // 任务目标(任务级,同任务相同);合并时只渲染一次
 	mergeable bool   // true for finding/goal event triggers (merge by taskID)
+	attempt   int    // 0=首次运行；>0=失败后自动重试的第 N 次(见 retryOrphanedTriggerRun)
 }
 
 func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) *Server {
@@ -684,6 +678,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/change-password", s.authChangePassword)
 
 	mux.HandleFunc("GET /api/health", s.health)
+	// 深度自检：/api/health 只表示"进程活着"，本端点额外检查依赖可达性。
+	// 需要登录（不在 requireAuth 白名单里），避免外部探测内部依赖状态。
+	mux.HandleFunc("GET /api/selfcheck", s.selfCheck)
 	mux.HandleFunc("GET /api/stats", s.stats)
 	mux.HandleFunc("GET /api/logs", s.getLogs)
 	mux.HandleFunc("GET /api/logs/history", s.getLogsHistory)
@@ -798,6 +795,9 @@ func (s *Server) Handler() http.Handler {
 	// 发现路径：把漏洞的溯源链渲染成白话时间线（溯源→目标判定→实测→证据）
 	mux.HandleFunc("GET /api/exploration/findings/{id}/discovery-path", s.findingDiscoveryPath)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/deepen", s.deepenFinding)
+	// 重生成报告：report_finding 触发的 reporter 运行是报告唯一写入者，上游抖动
+	// （429/5xx）会让漏洞停在「只有 evidence」。这个入口把同一条触发重新入队。
+	mux.HandleFunc("POST /api/exploration/findings/{id}/report/regenerate", s.regenerateFindingReport)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/retests", s.listFindingRetests)
 	mux.HandleFunc("GET /api/exploration/findings/retests/active", s.listActiveFindingRetests)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/retests", s.startFindingRetest)
@@ -848,19 +848,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm/records/tasks", s.pgLLMTasks)
 	mux.HandleFunc("GET /api/llm/records/by-model", s.pgTokenByModel) // 按模型聚合本任务 token 用量
 	mux.HandleFunc("GET /api/llm/records/{id}", s.pgGetLLMRecord)
-	// 大模型资产与密钥测绘
-	mux.HandleFunc("POST /api/llmhunt/scan", s.llmHuntScan)
-	mux.HandleFunc("POST /api/llmhunt/stop", s.llmHuntStop)
-	mux.HandleFunc("GET /api/llmhunt/status", s.llmHuntStatus)
-	mux.HandleFunc("GET /api/llmhunt/assets", s.llmHuntAssets)
-	mux.HandleFunc("GET /api/llmhunt/keys", s.llmHuntKeys)
-	mux.HandleFunc("POST /api/llmhunt/keyhunt/start", s.llmKeyHuntStart)
-	mux.HandleFunc("POST /api/llmhunt/keys/verify", s.llmVerifyKeys)
-	mux.HandleFunc("GET /api/llmhunt/keyhunt/status", s.llmKeyHuntStatus)
-	mux.HandleFunc("GET /api/llmhunt/key-stats", s.llmKeyStats)
-	mux.HandleFunc("GET /api/llmhunt/keys/{id}/reveal", s.llmHuntReveal)
-	mux.HandleFunc("DELETE /api/llmhunt/keys/{id}", s.llmHuntDeleteKey)
-	mux.HandleFunc("DELETE /api/llmhunt/assets/{id}", s.llmHuntDeleteAsset)
 	mux.HandleFunc("GET /api/vpn", s.listVPNProfiles)
 	mux.HandleFunc("POST /api/vpn", s.saveVPNProfile)
 	mux.HandleFunc("DELETE /api/vpn/{id}", s.deleteVPNProfile)
@@ -868,6 +855,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/vpn/{id}/stop", s.stopVPNProfile)
 	mux.HandleFunc("PUT /api/tasks/{id}/egress", s.setTaskEgress)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
+	// 出口自检：GET 回显当前状态，POST 立刻重测一次。前端「代理/直连」开关
+	// 保存后应调用 POST 拿最新结论，而不是等下一次重启。
+	mux.HandleFunc("GET /api/settings/egress/status", s.getEgressStatus)
+	mux.HandleFunc("POST /api/settings/egress/status", s.recheckEgressStatus)
+	mux.HandleFunc("POST /api/settings/traffic/passthrough/clear", s.clearPassthrough)
 	mux.HandleFunc("PUT /api/settings", s.putSettings)
 	// 漏洞 IM 推送。渠道是「多实例 + 各自过滤规则」的资源，因此独立成一组
 	// REST 接口，而不是塞进扁平的 /api/settings 键值里。
@@ -1054,6 +1046,24 @@ func (s *Server) Handler() http.Handler {
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (public — auth is enforced client-side and on the API). With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).
+	// 未匹配的 /api/* 路由回 JSON，而不是 http.ServeMux 的纯文本 "404 page not found"：
+	// 前端所有请求都走同一个 fetch 封装并解析 JSON 的 error 字段，纯文本会让
+	// JSON.parse 抛 SyntaxError，用户看到 "Unexpected token 'p'" 而不是"接口不存在"。
+	//
+	// 但必须保留可区分性：本仓有测试（task_control_routes_test.go）用「纯文本
+	// 404 page not found」判定"这条路由已被删除"，而非"路由在、对象不在"。
+	// 若把两者都变成同一种 JSON，就等于抹掉了"接口版本不匹配"这个排障信号。
+	// 所以这里额外给一个标记字段：handler 明确回 JSON，兜底回 JSON + no_route:true。
+	// 需要区分时看 no_route；前端展示统一仍是 error 字段，无需感知差异。
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		// 保留 ServeMux 原生文本行，供既有契约（测试/脚本）继续匹配；
+		// 同时给 JSON 客户端一个可解析的体。
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-ARTEX-No-Route", "1")
+		w.WriteHeader(http.StatusNotFound)
+		body := `{"error":"接口不存在: ` + r.Method + ` ` + r.URL.Path + `","no_route":true,"detail":"404 page not found"}`
+		_, _ = w.Write([]byte(body))
+	})
 	api := cors(s.requireAuth(mux))
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
@@ -1064,14 +1074,6 @@ func (s *Server) Handler() http.Handler {
 	root.HandleFunc("/device-bridge", s.deviceBridgeWS)
 	// 接入代理 APK：手机浏览器直接下，不走登录态。
 	root.HandleFunc("/device-agent.apk", s.deviceAgentAPK)
-	// 旧的大模型测绘独立页（/llmhunt）已并入 SPA（/function/llm-hunt）。
-	// 那份独立页自包含 HTML，从初版起就再没更新过（字段比 SPA 少、界面也缺了
-	// 后续的多维筛选/状态区分/导出），而且它挂在 api mux 上（实际路径是
-	// /api/llmhunt），网页上的 /llmhunt 一直由 SPA 兜底 → 404。保留旧书签可用，
-	// 直接跳到正式页面。
-	root.HandleFunc("/llmhunt", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/function/llm-hunt", http.StatusFound)
-	})
 	// 记录代理 CA：手机装了它才能解 HTTPS 明文。
 	root.HandleFunc("/device-ca.pem", s.deviceCA)
 	root.Handle("/", s.webuiHandler())
@@ -3599,6 +3601,80 @@ func (s *Server) getTrafficBlob(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// egressStatusPayload 组装出口状态。除了自检结果，还回显「实际在用的出口」，
+// 因为降级之后配置值仍在、但真正生效的是直连——只看 global_proxy 会误判。
+
+// runGateStat 把「全局 agent run 并发」摊平进状态接口。
+// 627 的 OOM 是重启后所有任务一起恢复、run 数瞬间堆到 15 造成的；
+// 有了这个字段，现场 GET 一次就能看到是不是又逼近上限。
+func (s *Server) runGateStat() map[string]any {
+	if s.engine == nil {
+		return map[string]any{"running": 0, "limit": 0}
+	}
+	running, limit := s.engine.RunGateSnapshot()
+	return map[string]any{"running": running, "limit": limit}
+}
+
+// mcpProcStat 把 MCP 子进程占用情况摊平成可序列化的结构。
+// 627 的 OOM 就是子进程线性累积造成的；把它放进状态接口，
+// 现场只要 GET 一次就能判断「是不是又堆满了」，不必登机器数进程。
+func mcpProcStat() map[string]any {
+	cur, cap := MCPProcSnapshot()
+	return map[string]any{"current": cur, "cap": cap}
+}
+
+func (s *Server) egressStatusPayload() map[string]any {
+	h := s.m.UpstreamStatus()
+	out := map[string]any{
+		"configured": h.Configured,
+		"reachable":  h.Reachable,
+		"degraded":   h.Degraded,
+		"error":      localizeErrMsg(h.Err),
+		"in_use":     s.m.ProxyAddr(),
+		"capture_on": s.m.TrafficEnabled(),
+		"vps_hosts":  s.m.VPSHostsForStatus(),
+		"passthrough_hosts": func() any {
+			hs := s.m.PassthroughHosts()
+			if hs == nil {
+				return []any{}
+			}
+			return hs
+		}(),
+		"vps_proxy":     s.m.VPSProxyForStatus(),
+		"egress_direct": s.m.EgressDirectForStatus(),
+		"egress_proxy":  s.m.EgressProxyForStatus(),
+		"mcp_procs":     mcpProcStat(),
+		"agent_runs":    s.runGateStat(),
+	}
+	if !h.CheckedAt.IsZero() {
+		out["checked_at"] = h.CheckedAt.Format(time.RFC3339)
+	}
+	return out
+}
+
+// clearPassthrough 清空"透传、不记录"的主机标记，让它们立刻重新走 MITM 录制。
+//
+// 为什么需要这个按钮：某一台主机 MITM 失败一次就会被标记透传（请求照常通、但
+// 不落库），期间产生的漏洞因此绑不上流量。以前只能重启进程解除；现在现场就能
+// 清掉重试，不必等重启，也不必人工去翻库。
+func (s *Server) clearPassthrough(w http.ResponseWriter, r *http.Request) {
+	n := s.m.ClearPassthrough()
+	log.Printf("[traffic] 人工清除透传标记 %d 个，这些主机将重新尝试 MITM 并记录", n)
+	writeJSON(w, 200, map[string]any{"ok": true, "cleared": n})
+}
+
+func (s *Server) getEgressStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, s.egressStatusPayload())
+}
+
+// recheckEgressStatus 立刻重探一次出口并回显结果。它只读探测、不改配置：
+// 若探测发现出口已不可用，会按与启动时相同的规则降级，并如实回显。
+func (s *Server) recheckEgressStatus(w http.ResponseWriter, r *http.Request) {
+	raw := s.m.GlobalProxy()
+	s.m.ReapplyGlobalProxy(raw)
+	writeJSON(w, 200, s.egressStatusPayload())
+}
+
 // getSettings returns the runtime app settings the UI toggles. The Brave API key
 // is returned as a boolean presence flag (brave_key_set), never the value itself,
 // so the UI can show "configured" without echoing the secret back.
@@ -3630,6 +3706,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
 		"web_search_proxy":         proxy,                       // 独立出口代理(http/https/socks5)，空=直连
 		"global_proxy":             s.m.GlobalProxy(),           // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
+		"egress_status":            s.egressStatusPayload(),     // 出口自检：是否可达 / 是否已降级
 		"python_interpreter":       strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
 		"workers":                  s.m.Workers(),               // 并发工作 agent 数(默认3)；对之后启动的任务生效
 		"task_concurrency_enabled": concOn,                      // 任务并发上限开关(默认关)
@@ -3707,10 +3784,14 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		WebSearchBackend *string `json:"web_search_backend"`
 		BraveKey         *string `json:"brave_search_api_key"`
 		TavilyKey        *string `json:"tavily_search_api_key"`
-		WebSearchProxy   *string `json:"web_search_proxy"`   // 独立出口代理(http/https/socks5)；null=不改，""=清空
-		GlobalProxy      *string `json:"global_proxy"`       // 全局出口代理(http/https/socks5)；null=不改，""=清空(直连)
-		PythonInterp     *string `json:"python_interpreter"` // 自定义脚本工具的 python 解释器路径
-		Workers          *int    `json:"workers"`            // 并发工作 agent 数(>0)；对之后启动的任务生效
+		WebSearchProxy   *string `json:"web_search_proxy"` // 独立出口代理(http/https/socks5)；null=不改，""=清空
+		GlobalProxy      *string `json:"global_proxy"`     // 全局出口代理(http/https/socks5)；null=不改，""=清空(直连)
+		// VPS 分流：列出的 host 经 socks 出网，但仍经过录制代理并落库，所以能绑 finding。
+		// 这两个字段此前只能改库+重启，线上遇到"某主机 TLS 失败只能走 VPS"时来不及。
+		VPSEgressProxy *string `json:"vps_egress_proxy"`   // null=不改；""=恢复内置默认
+		VPSEgressHosts *string `json:"vps_egress_hosts"`   // null=不改；""=清空名单(关闭分流)
+		PythonInterp   *string `json:"python_interpreter"` // 自定义脚本工具的 python 解释器路径
+		Workers        *int    `json:"workers"`            // 并发工作 agent 数(>0)；对之后启动的任务生效
 		// 任务并发上限:同时「运行中」的任务数上限。关闭=不限;开启后新建任务超限则排队,有空位自动启动。
 		ConcurrencyEnabled *bool `json:"task_concurrency_enabled"`
 		ConcurrencyLimit   *int  `json:"task_concurrency_limit"`
@@ -3892,6 +3973,25 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		changed = true // capture-off egress is baked into agents at build time → rebuild
+	}
+	if req.VPSEgressProxy != nil || req.VPSEgressHosts != nil {
+		// 部分更新：未指定的字段沿用当前值，免得只改名单把代理清空。
+		curProxy, curHosts := s.m.VPSEgress()
+		if req.VPSEgressProxy != nil {
+			curProxy = *req.VPSEgressProxy
+		}
+		if req.VPSEgressHosts != nil {
+			curHosts = *req.VPSEgressHosts
+		}
+		// 立即生效：SetVPSEgress 直接改 traffic 的分流指针，不走重建/重启。
+		if err := s.m.SetVPSEgress(curProxy, curHosts); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		// 新增的主机可能正卡在"透传不记录"里，顺手清掉，让它立刻重新录制。
+		if req.VPSEgressHosts != nil {
+			s.m.ClearPassthrough()
+		}
 	}
 	if req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil || req.TavilyKey != nil || req.WebSearchProxy != nil {
 		// Fill unspecified fields from current state so a partial PUT doesn't reset them.
@@ -4270,7 +4370,158 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func writeErr(w http.ResponseWriter, code int, msg string) {
-	writeJSON(w, code, map[string]any{"error": msg})
+	writeJSON(w, code, map[string]any{"error": localizeErrMsg(msg)})
+}
+
+// errMsgTranslations 把散落在各层的英文哨兵错误翻成人话。
+//
+// 为什么需要：db 层的哨兵错误（如 ErrTaskNotFound = errors.New("task not found")）
+// 被上面 100 多处 writeErr 原样直出到前端，用户看到的是英文技术串。
+// 逐个改调用点既容易漏、又会把 db 层的错误语义绑死在前端文案上；集中译一次，
+// 新增调用点自动受益，db 层仍可保留英文（日志与 errors.Is 判定都不受影响）。
+//
+// 用前缀/包含匹配而非精确匹配，因为哨兵常被 fmt.Errorf("%w: task %d") 包装——
+// 那类串里带着 id，精确匹配会漏。翻译时保留原文便于排障的技术信息。
+var errMsgTranslations = []struct{ en, zh string }{
+	// ── 顺序即优先级：更长的/更具体的模式必须排在更泛化的前面 ──
+	// 例："finding not found" 若排在 "not found" 之后，会被泛化成"目标不存在"。
+
+	// 会话与对话
+	{"side question not found", "追问不存在"},
+	{"conversation not found", "对话不存在"},
+	{"context task not found", "当前上下文的任务不存在"},
+	{"finding origin task or node is no longer available", "该漏洞的来源任务或节点已不存在"},
+	{"finding not available in task context", "该漏洞不属于当前任务"},
+	{"no active task", "当前没有活跃任务"},
+	{"no findings selected", "未选择任何漏洞"},
+	{"saved provider is unavailable", "已保存的模型配置不可用"},
+
+	// 实体不存在（具体 → 泛化）
+	{"task not found", "任务不存在"},
+	{"archive not found", "归档不存在"},
+	{"finding not found", "漏洞记录不存在"},
+	{"hit not found", "命中不存在"},
+	{"pending not found", "待处理项不存在"},
+	{"approval not found", "审批单不存在"},
+	{"intent not found", "意图不存在"},
+	{"asset not found", "资产不存在"},
+	{"session not found", "会话不存在"},
+	{"skill not found", "技能不存在"},
+	{"agent not found", "智能体不存在"},
+	{"company not found", "公司不存在"},
+	{"scope row not found", "范围记录不存在"},
+	{"file not found", "文件不存在"},
+	{"record not found", "记录不存在"},
+	{"not found", "目标不存在"},
+
+	// id / 参数不合法（"bad xxx id" 是最高频的一类）
+	{"bad rule id", "规则 id 无效"},
+	{"bad finding id", "漏洞 id 无效"},
+	{"bad task id", "任务 id 无效"},
+	{"bad intent id", "意图 id 无效"},
+	{"bad trigger id", "触发器 id 无效"},
+	{"bad constraint id", "约束 id 无效"},
+	{"bad binding id", "绑定 id 无效"},
+	{"bad goal id", "目标 id 无效"},
+	{"bad pending id", "待处理项 id 无效"},
+	{"bad approval id", "审批 id 无效"},
+	{"bad conversation id", "对话 id 无效"},
+	{"bad scope id", "范围 id 无效"},
+	{"bad session", "会话无效"},
+	{"bad seq", "序号无效"},
+	{"bad format", "格式无效"},
+	{"bad status", "状态值无效"},
+	{"bad severity", "严重性取值无效"},
+	{"bad scope", "范围无效"},
+	{"invalid binding id", "绑定 id 无效"},
+	{"invalid company id", "公司 id 无效"},
+	{"invalid scope id", "范围 id 无效"},
+	{"invalid skill name", "技能名称不合法"},
+	{"skill name must be 1-64", "技能名称需为 1-64 位小写字母/数字/连字符，且不能以连字符开头、结尾或连续出现"},
+	{"skill already exists", "同名技能已存在"},
+	{"invalid id", "id 无效"},
+	{"missing session_id", "缺少会话标识，请先选择或创建一个 OOB 会话"},
+	{"missing task", "缺少任务标识"},
+	{"finding origin task is no longer available", "该漏洞的来源任务已不存在"},
+	{"task is being deleted", "任务正在删除中，请稍后再试"},
+	{"invalid finding id", "漏洞 id 无效"},
+	{"bad id", "id 无效"},
+	{"no task", "未指定任务"},
+	{"missing host", "缺少主机"},
+	{"missing hosts", "缺少主机列表"},
+	{"missing hash", "缺少哈希值"},
+	{"missing id", "缺少 id"},
+	{"streaming unavailable", "当前不支持流式输出"},
+	{"ids required", "缺少 id"},
+	{"name required", "名称不能为空"},
+	{"description is required", "描述不能为空"},
+	{"api_key required", "缺少 API Key"},
+	{"invalid JSON", "请求内容不是合法 JSON"},
+	{"invalid body", "请求内容不合法"},
+	{"bad json", "请求内容不是合法 JSON"},
+
+	// 动作取值
+	{"action must be pause|resume|cancel", "操作只支持 暂停/继续/取消"},
+	{"action must be pause|resume", "操作只支持 暂停/继续"},
+	{"nothing to update: provide status/severity/name/vulnclass", "没有要更新的内容，请至少提供 状态/严重性/名称/漏洞分类 之一"},
+
+	// 依赖 / 环境
+	{"database unavailable", "数据库暂时不可用，请稍后重试"},
+	{"traffic disabled", "流量录制当前已关闭，请先在设置里打开"},
+	{"streaming unsupported", "当前版本不支持流式输出"},
+	{"provider init failed", "模型配置初始化失败"},
+	{"persist provider failed", "模型配置保存失败"},
+	{"permission denied", "没有权限"},
+	{"unsupported", "当前版本不支持该操作"},
+	{"already exists", "已存在，无需重复创建"},
+	{"timeout", "操作超时，请稍后重试"},
+	{"connection refused", "连接被拒绝"},
+	{"db:", "数据库错误"},
+}
+
+// trailingNumber 取出文本里的最后一个数字，用于在中文提示后附上对象 id。
+// 只认数字是刻意的：id 是排障时唯一有用的定位信息，其余英文词拼进中文只会更难读。
+func trailingNumber(s string) string {
+	fields := strings.Fields(s)
+	for i := len(fields) - 1; i >= 0; i-- {
+		f := strings.Trim(fields[i], ".,;:()[]")
+		if f == "" {
+			continue
+		}
+		allDigit := true
+		for _, r := range f {
+			if r < '0' || r > '9' {
+				allDigit = false
+				break
+			}
+		}
+		if allDigit {
+			return f
+		}
+	}
+	return ""
+}
+
+// localizeErrMsg 返回给人看的中文提示；未命中翻译表时原样返回，
+// 避免把未知错误吞成一句"未知错误"而丢掉排障线索。
+func localizeErrMsg(msg string) string {
+	lower := strings.ToLower(msg)
+	for _, t := range errMsgTranslations {
+		// 两边都要小写：只转 msg 的话，含大写的模式（如 "invalid JSON"）
+		// 永远匹配不到，等于该条规则失效。
+		if strings.Contains(lower, strings.ToLower(t.en)) {
+			// 只在后面跟着数字 id 时保留上下文（如 "task not found: task 42"）。
+			// 不能无条件保留剩余文本：像 "unsupported format" 这种，
+			// 剩余部分是形容词的宾语，拼成"不支持该操作（format）"反而不像人话。
+			rest := strings.TrimSpace(strings.TrimPrefix(lower, t.en))
+			rest = strings.TrimSpace(strings.TrimPrefix(rest, ":"))
+			if id := trailingNumber(rest); id != "" {
+				return t.zh + "（" + id + "）"
+			}
+			return t.zh
+		}
+	}
+	return msg
 }
 
 func atoiDefault(s string, d int) int {

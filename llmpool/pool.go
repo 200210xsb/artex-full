@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"iter"
 	"log"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -262,8 +263,46 @@ func isHardFailure(err error) bool {
 // trimErr shortens an error for logs/UI — provider bodies can be long.
 func trimErr(err error) string {
 	s := strings.TrimSpace(strings.ReplaceAll(err.Error(), "\n", " "))
+	s = redactSecrets(s)
 	if len(s) > 300 {
 		s = s[:300] + "…"
+	}
+	return s
+}
+
+// redactPatterns 覆盖上游错误体里最容易夹带凭据的形态。
+//
+// 为什么需要：trimErr 原来只截断不脱敏。LLM 端点的 4xx/5xx body 常把整个请求头
+// 回显出来（OpenAI 兼容实现尤其常见），于是 "Authorization: Bearer sk-..." 会
+// 原样进 journald。生产日志目前干净只是因为还没触发过这类错误，不是安全保证。
+// 日志会长期留存且常被导出排障，凭据一旦进去就只能轮换。
+// ARTEX_LOG_REDACT=0 可关闭（仅排障时短时使用）；默认开启。
+var redactPatterns = []struct {
+	re   *regexp.Regexp
+	repl string
+}{
+	// Authorization: Bearer xxx / Basic xxx / 任意 scheme
+	{regexp.MustCompile(`(?i)(authorization\s*[:=]\s*)(bearer|basic|token)?\s*[^\s",;]+`), `$1$2 ***`},
+	// 常见 key 名 = 值。要同时吃下 JSON 形（"api_key":"xxx"）与裸形（api_key=xxx）：
+	// 中间允许引号，值本身用引号包裹或裸写都要覆盖。
+	{regexp.MustCompile(`(?i)\b(api[_-]?key|apikey|access[_-]?key(?:[_-]?id)?|secret[_-]?key|secret|password|passwd|token)\b"?\s*[:=]\s*"?([^\s",;)]{3,})"?`), `$1=***`},
+	// OpenAI / Anthropic / 阿里云等前缀型密钥
+	{regexp.MustCompile(`\b(sk|ak|pk)-[A-Za-z0-9_-]{16,}`), `***`},
+	{regexp.MustCompile(`\bAKID[A-Za-z0-9]{12,}`), `***`},
+	{regexp.MustCompile(`\bAKIA[A-Z0-9]{12,}`), `***`},
+	// PEM 私钥块
+	{regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)`), `***PRIVATE KEY***`},
+	// URL 里的 user:pass@
+	{regexp.MustCompile(`://[^:/\s@]+:[^@/\s]+@`), `://***:***@`},
+}
+
+// redactSecrets 抹掉错误串里的凭据。默认开启；ARTEX_LOG_REDACT=0 时原样返回。
+func redactSecrets(s string) string {
+	if os.Getenv("ARTEX_LOG_REDACT") == "0" {
+		return s
+	}
+	for _, p := range redactPatterns {
+		s = p.re.ReplaceAllString(s, p.repl)
 	}
 	return s
 }
